@@ -21,8 +21,10 @@ $ rattle-pm check                    # run the prebuilt antt over the twins, rec
 | `proof-status [--json]` | Render the verdict table: what proved what (`✓` / `◌` / `✗`) |
 
 A package **is a git repo** with `vX.Y.Z` tags — no registry server, no index, nothing to host.
-The lock pins the exact revision *and* a content hash of the fetched tree, because a Rattle
-package's source and proof files are part of its bytes. The `proved` field is a Rattle-specific
+The lock pins the exact revision *and* a canonical package-tree hash. Paths are encoded with
+POSIX separators, file paths and contents are length-framed, and the full SHA-256 digest is
+stored. Git metadata is excluded. Regression tests cover stable hashes across roots, metadata
+exclusion, and path/content changes. The `proved` field is a Rattle-specific
 declaration about the package; it is not, by itself, evidence that a verifier has run.
 
 Design and porting strategy: [STRATEGY.md](STRATEGY.md), [PORTING.md](PORTING.md).
