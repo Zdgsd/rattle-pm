@@ -10,6 +10,7 @@ rattle.toml, BUILD.bazel, src/, specs/ and proofs/.
   rattle-pm add URL[@TAG]        add a dependency: resolve it, fetch it, lock it
   rattle-pm install [--frozen]   resolve + fetch every dependency, write or verify rattle.lock
   rattle-pm path NAME            print where a locked package lives in the store
+  rattle-pm proof-status [--json] render the verdict table: what proved what
 
 The store is .rattle/store/<name>@<rev>/ (override with RATTLE_PM_STORE). The lock pins the
 exact revision and the content hash of the fetched tree; `install --frozen` is the CI mode.
@@ -90,6 +91,17 @@ def dump_manifest(m):
             else:
                 inner = ", ".join('%s = "%s"' % (k, v) for k, v in sorted(spec.items()))
                 lines.append("%s = { %s }" % (name, inner))
+    proof = m.get("proof")
+    if proof:
+        lines += ["", "[proof]"]
+        if proof.get("proved") is not None:
+            lines.append("proved = [%s]" % ", ".join('"%s"' % x for x in proof["proved"]))
+        if proof.get("open") is not None:
+            lines.append("open = [%s]" % ", ".join('"%s"' % x for x in proof["open"]))
+        if proof.get("axioms") is not None:
+            lines.append("axioms = [%s]" % ", ".join('"%s"' % x for x in proof["axioms"]))
+        if proof.get("checked"):
+            lines.append('checked = "%s"' % proof["checked"])
     return "\n".join(lines) + "\n"
 
 
@@ -189,6 +201,31 @@ def dep_proved(dest):
         with open(path, "rb") as f:
             return bool(tomllib.load(f).get("package", {}).get("proved"))
     return False
+
+
+# ---------------------------------------------------------------- proof evidence
+
+
+def read_proof(root):
+    """The optional [proof] section of a package's manifest: what it proved, what
+    it left open, which axioms it relies on, which toolchain checked it. None if
+    the manifest carries no [proof] section."""
+    path = Path(root) / MANIFEST
+    if not path.exists():
+        return None
+    with open(path, "rb") as f:
+        return tomllib.load(f).get("proof")
+
+
+def verdict(proved_flag, proof):
+    """Collapse a package's `proved` flag and its [proof] details into one word:
+    proved / partial / unproved. This is the badge a registry would display, and
+    the one field no other language's package manager has."""
+    if proved_flag:
+        return "proved"
+    if proof and (proof.get("proved") or proof.get("open") or proof.get("axioms")):
+        return "partial"
+    return "unproved"
 
 
 # ---------------------------------------------------------------- lock
@@ -350,6 +387,56 @@ def cmd_path(args):
     print(dest)
 
 
+def cmd_proof_status(args):
+    """Render the verdict table: what this project proved, and what every locked
+    dependency proved. The receipts a package manager should show, not assert."""
+    root = Path.cwd()
+    m = read_manifest(root)
+    pkg = m.get("package", {})
+    rows = [(pkg.get("name", "."), bool(pkg.get("proved")), m.get("proof"))]
+
+    lock_path = root / LOCKFILE
+    if lock_path.exists():
+        with open(lock_path, "rb") as f:
+            lock = tomllib.load(f)
+        for entry in lock.get("package", []):
+            name = entry.get("name", "?")
+            rev = entry.get("rev", "")
+            dep_proof = read_proof(store_dir(name, rev)) if rev else None
+            rows.append((name, bool(entry.get("proved")), dep_proof))
+
+    if args.json:
+        import json as _json
+        out = [{"package": n, "verdict": verdict(p, pr),
+                "proved": (pr or {}).get("proved", []),
+                "open": (pr or {}).get("open", []),
+                "axioms": (pr or {}).get("axioms", []),
+                "checked": (pr or {}).get("checked")} for n, p, pr in rows]
+        print(_json.dumps(out, indent=2))
+        return
+
+    marks = {"proved": "✓", "partial": "◌", "unproved": "✗"}
+    data = []
+    for n, p, pr in rows:
+        pr = pr or {}
+        v = verdict(p, pr)
+        data.append([n, marks[v] + " " + v,
+                     ", ".join(pr.get("proved") or []) or "—",
+                     ", ".join(pr.get("open") or []) or "—",
+                     ", ".join(pr.get("axioms") or []) or "—",
+                     pr.get("checked") or "—"])
+    headers = ["PACKAGE", "VERDICT", "PROVED", "OPEN", "AXIOMS", "CHECKED"]
+    widths = [max(len(headers[i]), max((len(r[i]) for r in data), default=0))
+              for i in range(len(headers))]
+
+    def fmt(row):
+        return "  ".join(row[i].ljust(widths[i]) for i in range(len(headers))).rstrip()
+
+    print(fmt(headers))
+    for r in data:
+        print(fmt(r))
+
+
 def main():
     ap = argparse.ArgumentParser(prog="rattle-pm", description=__doc__.split("\n")[0])
     ap.add_argument("--version", action="version", version="rattle-pm " + VERSION)
@@ -373,6 +460,10 @@ def main():
     p = sub.add_parser("path", help="print where a locked package lives")
     p.add_argument("name")
     p.set_defaults(fn=cmd_path)
+
+    p = sub.add_parser("proof-status", help="render the verdict table (what proved what)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(fn=cmd_proof_status)
 
     args = ap.parse_args()
     args.fn(args)

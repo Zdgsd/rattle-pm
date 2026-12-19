@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `rattle-pm proof-status [--json]` — the verdict table: what this project proved and what
+  every locked dependency proved (`✓ proved` / `◌ partial` / `✗ unproved`), with the receipts
+  (proved declarations, open items, axioms, checking toolchain). The one field no other
+  language's package manager has, now rendered instead of asserted.
+- `[proof]` manifest section in `rattle.toml`: `proved`, `open`, `axioms`, `checked`.
+  `dump_manifest` preserves it across `add`/`install` round-trips.
+
 ## [0.1.0] - 2026-12-19
 
 ### Added
