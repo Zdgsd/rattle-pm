@@ -1,5 +1,7 @@
 # rattle-pm
 
+[![Tests](https://github.com/Zdgsd/rattle-pm/actions/workflows/tests.yml/badge.svg)](https://github.com/Zdgsd/rattle-pm/actions/workflows/tests.yml)
+
 A package manager for [Rattle](https://github.com/anthropics/rattle) — v0 prototype.
 **Lockfile first, registry later.**
 
