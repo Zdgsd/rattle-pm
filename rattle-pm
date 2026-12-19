@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+# Copyright 2026 Zdgsd
+# SPDX-License-Identifier: Apache-2.0
+"""rattle-pm — Rattle's package manager (v0 prototype).
+
+Lockfile first, registry later. A package is a git repo tagged vX.Y.Z whose root holds
+rattle.toml, BUILD.bazel, src/, specs/ and proofs/.
+
+  rattle-pm new NAME [--lib]     scaffold a crate (rattle.toml, BUILD.bazel, src/, specs/, proofs/)
+  rattle-pm add URL[@TAG]        add a dependency: resolve it, fetch it, lock it
+  rattle-pm install [--frozen]   resolve + fetch every dependency, write or verify rattle.lock
+  rattle-pm path NAME            print where a locked package lives in the store
+
+The store is .rattle/store/<name>@<rev>/ (override with RATTLE_PM_STORE). The lock pins the
+exact revision and the content hash of the fetched tree; `install --frozen` is the CI mode.
+"""
+
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+VERSION = "0.1.0"
+MANIFEST = "rattle.toml"
+LOCKFILE = "rattle.lock"
+STORE = Path(os.environ.get("RATTLE_PM_STORE", ".rattle/store"))
+DEFAULT_TARGET = "x86_64-linux"
+
+# The AnTT import block every .antt file needs (rattle skill: unused imports are harmless).
+IMPORT_BLOCK = """\
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌"""
+
+HEADER = "-- Copyright 2026\n-- SPDX-License-Identifier: Apache-2.0\n"
+
+
+def die(msg):
+    sys.exit("rattle-pm: %s" % msg)
+
+
+def git(*args, cwd=None):
+    p = subprocess.run(("git", *args), cwd=cwd, capture_output=True, text=True)
+    if p.returncode != 0:
+        die("git %s failed: %s" % (" ".join(args), p.stderr.strip()))
+    return p.stdout
+
+
+# ---------------------------------------------------------------- manifests
+
+
+def read_manifest(root):
+    path = Path(root) / MANIFEST
+    if not path.exists():
+        die("no %s in %s — run `rattle-pm new NAME` first" % (MANIFEST, root))
+    with open(path, "rb") as f:
+        return tomllib.load(f)
+
+
+def dump_manifest(m):
+    lines = ["[package]"]
+    pkg = m.get("package", {})
+    lines.append('name = "%s"' % pkg.get("name", ""))
+    lines.append('version = "%s"' % pkg.get("version", "0.0.0"))
+    targets = pkg.get("targets") or [DEFAULT_TARGET]
+    lines.append("targets = [%s]" % ", ".join('"%s"' % t for t in targets))
+    lines.append("proved = %s" % ("true" if pkg.get("proved") else "false"))
+    deps = m.get("dependencies") or {}
+    if deps:
+        lines += ["", "[dependencies]"]
+        for name, spec in sorted(deps.items()):
+            if isinstance(spec, str):
+                lines.append('%s = "%s"' % (name, spec))
+            else:
+                inner = ", ".join('%s = "%s"' % (k, v) for k, v in sorted(spec.items()))
+                lines.append("%s = { %s }" % (name, inner))
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------- resolution
+
+
+def ls_remote(url):
+    """Returns (tags, heads) mappings of name -> revision."""
+    tags, heads = {}, {}
+    for line in git("ls-remote", url).splitlines():
+        rev, _, ref = line.partition("\t")
+        if ref.startswith("refs/tags/"):
+            ref = ref[len("refs/tags/"):]
+            if ref.endswith("^{}"):  # the peeled commit line, which wins
+                tags[ref[:-3]] = rev
+            else:
+                tags.setdefault(ref, rev)
+        elif ref.startswith("refs/heads/"):
+            heads[ref[len("refs/heads/"):]] = rev
+    return tags, heads
+
+
+def version_key(tag):
+    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", tag)
+    return tuple(int(g) for g in m.groups()) if m else (0, 0, 0)
+
+
+def split_spec(src):
+    """'URL[@TAG]' -> (url, tag|None)."""
+    if "@" in src:
+        url, _, tag = src.rpartition("@")
+        return url, tag
+    return src, None
+
+
+def repo_name(url):
+    name = url.rstrip("/").rsplit("/", 1)[-1]
+    return name[:-4] if name.endswith(".git") else name
+
+
+def resolve(url, tag=None):
+    """Returns (rev, source, warning|None)."""
+    tags, heads = ls_remote(url)
+    if tag:
+        if tag not in tags:
+            die("%s has no tag %s (has: %s)" % (url, tag, ", ".join(sorted(tags)) or "none"))
+        return tags[tag], "git+%s?tag=%s" % (url, tag), None
+    if not tags:
+        branch = next((b for b in ("main", "master", "trunk") if b in heads), None)
+        if branch is None and heads:
+            branch = sorted(heads)[0]
+        if branch is None:
+            die("%s has neither tags nor branches" % url)
+        return heads[branch], "git+%s?branch=%s" % (url, branch), \
+            "no tags; pinned to branch %s (tag it for a stable lock)" % branch
+    best = max(tags, key=version_key)
+    return tags[best], "git+%s?tag=%s" % (url, best), None
+
+
+# ---------------------------------------------------------------- fetching
+
+
+def store_dir(name, rev):
+    return STORE / ("%s@%s" % (name, rev[:12]))
+
+
+def fetch(name, url, rev):
+    dest = store_dir(name, rev)
+    if dest.exists():
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(dir=dest.parent))
+    try:
+        git("clone", "--quiet", url, str(tmp / "clone"))
+        git("checkout", "--quiet", rev, cwd=str(tmp / "clone"))
+        shutil.rmtree(dest, ignore_errors=True)
+        (tmp / "clone").rename(dest)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return dest
+
+
+def content_hash(root):
+    h = hashlib.sha256()
+    files = sorted(p for p in Path(root).rglob("*")
+                   if p.is_file() and ".git" not in p.relative_to(root).parts)
+    for p in files:
+        h.update(str(p.relative_to(root)).encode())
+        h.update(b"\0" + p.read_bytes() + b"\0")
+    return "sha256:" + h.hexdigest()[:32]
+
+
+def dep_proved(dest):
+    """The `proved` flag of a fetched package's own manifest."""
+    path = Path(dest) / MANIFEST
+    if path.exists():
+        with open(path, "rb") as f:
+            return bool(tomllib.load(f).get("package", {}).get("proved"))
+    return False
+
+
+# ---------------------------------------------------------------- lock
+
+
+def resolve_all(manifest, root):
+    """Resolve, fetch and hash every dependency. Returns (entries, warnings)."""
+    entries, warnings = [], []
+    for name, spec in sorted((manifest.get("dependencies") or {}).items()):
+        if isinstance(spec, dict) and "path" in spec:
+            p = Path(spec["path"])
+            if not (p / MANIFEST).exists():
+                die("dependency %s: path %s has no %s" % (name, p, MANIFEST))
+            entries.append({"name": name, "source": "path+" + spec["path"], "rev": "",
+                            "hash": content_hash(p), "proved": dep_proved(p)})
+            continue
+        if isinstance(spec, str):
+            url, tag = split_spec(spec)
+        elif isinstance(spec, dict):
+            url, tag = spec.get("git"), spec.get("tag")
+        else:
+            url = tag = None
+        if not url:
+            die("dependency %s: needs git = \"URL\" or path = \"DIR\"" % name)
+        rev, source, warn = resolve(url, tag)
+        if warn:
+            warnings.append("%s: %s" % (name, warn))
+        dest = fetch(name, url, rev)
+        entries.append({"name": name, "source": source, "rev": rev,
+                        "hash": content_hash(dest), "proved": dep_proved(dest)})
+    return entries, warnings
+
+
+def dump_lock(entries):
+    lines = ["# @generated by rattle-pm — do not edit. Commit this file.",
+             "#",
+             "# One [[package]] per dependency: the exact revision fetched, the content",
+             "# hash of its tree, and its verdict level. `rattle-pm install --frozen`",
+             "# fails when the lock no longer matches the manifest."]
+    for e in entries:
+        lines += ["", "[[package]]",
+                  'name = "%s"' % e["name"],
+                  'source = "%s"' % e["source"]]
+        if e["rev"]:
+            lines.append('rev = "%s"' % e["rev"])
+        lines.append('hash = "%s"' % e["hash"])
+        lines.append("proved = %s" % ("true" if e["proved"] else "false"))
+    return "\n".join(lines) + "\n"
+
+
+def write_lock(entries, frozen=False):
+    text = dump_lock(entries)
+    path = Path.cwd() / LOCKFILE
+    if frozen:
+        if not path.exists():
+            die("--frozen but there is no %s; run `rattle-pm install`" % LOCKFILE)
+        if path.read_text() != text:
+            die("--frozen: %s is stale; run `rattle-pm install`" % LOCKFILE)
+        print("rattle-pm: %s is up to date" % LOCKFILE)
+        return
+    path.write_text(text)
+    print("rattle-pm: wrote %s (%d dependenc%s)" %
+          (LOCKFILE, len(entries), "y" if len(entries) == 1 else "ies"))
+
+
+# ---------------------------------------------------------------- commands
+
+
+def cmd_new(args):
+    root = Path.cwd() / args.name
+    if root.exists() and any(root.iterdir()):
+        die("%s exists and is not empty" % args.name)
+    (root / "src").mkdir(parents=True)
+    lib = args.lib
+    rule = "rattle_library" if lib else "rattle_binary"
+    (root / "BUILD.bazel").write_text(
+        'load("@rattle//bazel:rules.bzl", "%s")\n\n%s(\n    name = "%s",\n'
+        '    deps = ["@rattle//library/std"],\n)\n' % (rule, rule, args.name))
+    if lib:
+        (root / "src" / "lib.rt").write_text(
+            '#![targets("x86_64-linux")]\n\npub fn hello() -> u32 {\n    42\n}\n')
+    else:
+        (root / "src" / "main.rt").write_text(
+            '#![targets("x86_64-linux")]\n\n#[unconfined]\nfn main() {\n'
+            '    println!("hello from rattle");\n}\n')
+    (root / "specs").mkdir()
+    (root / "specs" / "Lib.antt").write_text(HEADER + "\n" + IMPORT_BLOCK + "\n")
+    (root / "proofs").mkdir()
+    (root / "proofs" / "Lib.antt").write_text(
+        HEADER + "\nfrom RattleGenerated.Prelude use ThisTarget\n"
+        "mod proofs ⦃this_target : ThisTarget⦄ where\n\n"
+        "pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic\n\n"
+        + IMPORT_BLOCK + "\n")
+    (root / MANIFEST).write_text(
+        '[package]\nname = "%s"\nversion = "0.1.0"\n'
+        'targets = ["x86_64-linux"]\nproved = false\n' % args.name)
+    if not args.no_git:
+        git("init", "-q", "-b", "main", cwd=str(root))
+        git("add", "-A", cwd=str(root))
+        git("-c", "user.name=rattle-pm", "-c", "user.email=rattle-pm@localhost",
+            "commit", "-q", "-m", "%s v0.1.0" % args.name, cwd=str(root))
+        git("tag", "v0.1.0", cwd=str(root))
+    kind = "library" if lib else "binary"
+    print("rattle-pm: created %s crate %s (%s)" % (kind, args.name, root))
+    print("  next: bazel run //%s:%s.dev   (or: rattle build --unproved)" % (args.name, args.name))
+
+
+def cmd_add(args):
+    root = Path.cwd()
+    url, tag = split_spec(args.src)
+    name = args.name or repo_name(url)
+    m = read_manifest(root) if (root / MANIFEST).exists() else \
+        {"package": {"name": root.name, "version": "0.1.0"}}
+    spec = {"git": url}
+    if tag:
+        spec["tag"] = tag
+    (m.setdefault("dependencies", {}))[name] = spec
+    (root / MANIFEST).write_text(dump_manifest(m))
+    entries, warnings = resolve_all(m, root)
+    write_lock(entries)
+    for w in warnings:
+        print("rattle-pm: warning: %s" % w)
+    entry = next(e for e in entries if e["name"] == name)
+    print("rattle-pm: added %s -> %s" % (name, entry["source"]))
+    if entry["rev"]:
+        print("  for Bazel, add to MODULE.bazel:")
+        print('    bazel_dep(name = "%s")' % name)
+        print('    local_path_override(module_name = "%s", path = "%s")'
+              % (name, store_dir(name, entry["rev"])))
+
+
+def cmd_install(args):
+    m = read_manifest(Path.cwd())
+    entries, warnings = resolve_all(m, Path.cwd())
+    write_lock(entries, frozen=args.frozen)
+    for w in warnings:
+        print("rattle-pm: warning: %s" % w)
+
+
+def cmd_path(args):
+    root = Path.cwd()
+    m = read_manifest(root)
+    lock_path = root / LOCKFILE
+    rev = None
+    if lock_path.exists():
+        with open(lock_path, "rb") as f:
+            for entry in tomllib.load(f).get("package", []):
+                if entry.get("name") == args.name and entry.get("rev"):
+                    rev = entry["rev"]
+    if rev is None:
+        spec = (m.get("dependencies") or {}).get(args.name)
+        if spec is None:
+            die("%s is not a dependency" % args.name)
+        url, tag = (split_spec(spec) if isinstance(spec, str) else (spec.get("git"), spec.get("tag")))
+        rev, _, _ = resolve(url, tag)
+    dest = store_dir(args.name, rev)
+    if not dest.exists():
+        die("%s is not fetched yet; run `rattle-pm install`" % args.name)
+    print(dest)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="rattle-pm", description=__doc__.split("\n")[0])
+    ap.add_argument("--version", action="version", version="rattle-pm " + VERSION)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("new", help="scaffold a crate")
+    p.add_argument("name")
+    p.add_argument("--lib", action="store_true", help="a library crate (src/lib.rt)")
+    p.add_argument("--no-git", action="store_true", help="skip git init/commit/tag")
+    p.set_defaults(fn=cmd_new)
+
+    p = sub.add_parser("add", help="add a dependency: URL[@TAG]")
+    p.add_argument("src", metavar="URL[@TAG]")
+    p.add_argument("--name", help="package name (default: the repo's)")
+    p.set_defaults(fn=cmd_add)
+
+    p = sub.add_parser("install", help="resolve, fetch and lock every dependency")
+    p.add_argument("--frozen", action="store_true", help="fail if the lock would change")
+    p.set_defaults(fn=cmd_install)
+
+    p = sub.add_parser("path", help="print where a locked package lives")
+    p.add_argument("name")
+    p.set_defaults(fn=cmd_path)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
