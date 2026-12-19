@@ -186,13 +186,28 @@ def fetch(name, url, rev):
 
 
 def content_hash(root):
+    """Hash a package tree with platform-independent paths and full SHA-256.
+
+    Each file is framed as length(path) || path || length(contents) || contents.
+    POSIX relative paths make the same tree hash identically on Windows and
+    Unix. Length prefixes avoid ambiguous concatenations.
+    """
     h = hashlib.sha256()
-    files = sorted(p for p in Path(root).rglob("*")
-                   if p.is_file() and ".git" not in p.relative_to(root).parts)
-    for p in files:
-        h.update(str(p.relative_to(root)).encode())
-        h.update(b"\0" + p.read_bytes() + b"\0")
-    return "sha256:" + h.hexdigest()[:32]
+    files = []
+    for path in Path(root).rglob("*"):
+        relative = path.relative_to(root)
+        if path.is_file() and ".git" not in relative.parts:
+            files.append((relative.as_posix(), path))
+
+    for relative, path in sorted(files, key=lambda item: item[0]):
+        path_bytes = relative.encode("utf-8")
+        data = path.read_bytes()
+        h.update(len(path_bytes).to_bytes(8, "big"))
+        h.update(path_bytes)
+        h.update(len(data).to_bytes(8, "big"))
+        h.update(data)
+
+    return "sha256:" + h.hexdigest()
 
 
 def dep_proved(dest):
