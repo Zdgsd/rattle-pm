@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Package-tree hashes now use sorted POSIX-relative paths, length-framed path/content bytes, and the full 64-character SHA-256 digest. Git metadata is excluded; regression tests cover root independence, metadata exclusion, and path/content changes.
+
 ### Added
 
 - `rattle-pm check [FILES...]` — runs the prebuilt antt over every AnTT twin under
