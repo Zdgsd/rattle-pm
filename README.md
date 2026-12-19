@@ -21,11 +21,25 @@ $ rattle-pm check                    # run the prebuilt antt over the twins, rec
 | `proof-status [--json]` | Render the verdict table: what proved what (`✓` / `◌` / `✗`) |
 
 A package **is a git repo** with `vX.Y.Z` tags — no registry server, no index, nothing to host.
-The lock pins the exact revision *and* the content hash of the fetched tree, because a Rattle
-package's proofs are part of its bytes. `proved = true|false` in the manifest is the one field no
-other language's package manager has: it says whether the crate's proofs are part of its build.
+The lock pins the exact revision *and* a content hash of the fetched tree, because a Rattle
+package's source and proof files are part of its bytes. The `proved` field is a Rattle-specific
+declaration about the package; it is not, by itself, evidence that a verifier has run.
 
 Design and porting strategy: [STRATEGY.md](STRATEGY.md), [PORTING.md](PORTING.md).
+
+## Proof-status caveat
+
+`proof-status` displays the `proved` and `[proof]` metadata written in package manifests.
+It does not independently verify a dependency or certify that its checker receipt is current.
+Use `rattle-pm check` to run the local AnTT checker over the current project's spec files.
+That command records a receipt in `rattle.toml`; the receipt is a record of that run, not a
+signed provenance attestation.
+
+## Help wanted
+
+The v0 workflow needs testing against real packages, especially fresh clones, lockfile
+reproducibility and frozen installs. The test request is tracked in
+[issue #1](https://github.com/Zdgsd/rattle-pm/issues/1).
 
 Python ≥ 3.11, git, nothing else. The real CLI will live in the compiler (`cli/rattle/src/`),
 written in Rattle — this prototype validates the format and workflow first.
