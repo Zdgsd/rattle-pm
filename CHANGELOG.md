@@ -19,10 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `$RATTLE_PM_ANN`, PATH, or `~/.local/bin/antt`. `--json`, `--quiet`, `--no-write`
   flags; exit 1 when any twin is rejected, so CI can gate on it. The twin checks
   first; the `.rt` code follows.
-- `rattle-pm proof-status [--json]` — the verdict table: what this project proved and what
-  every locked dependency proved (`✓ proved` / `◌ partial` / `✗ unproved`), with the receipts
-  (proved declarations, open items, axioms, checking toolchain). The one field no other
-  language's package manager has, now rendered instead of asserted.
+- `rattle-pm proof-status [--json]` — a package-level view of the `proved` and `[proof]`
+  metadata declared by the project and locked dependencies (`✓` / `◌` / `✗`). It displays
+  declared proved items, open items, axioms and the recorded checker description. It does not
+  independently verify dependencies or certify that a recorded receipt is current.
 - `[proof]` manifest section in `rattle.toml`: `proved`, `open`, `axioms`, `checked`.
   `dump_manifest` preserves it across `add`/`install` round-trips.
 
