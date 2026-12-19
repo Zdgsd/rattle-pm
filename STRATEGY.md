@@ -112,6 +112,13 @@ The prototype (`rattle-pm`, Python, ~300 lines) exists to **validate the format 
 today; Phase B ports it into the compiler CLI as verified Rattle code — the package manager
 eating its own dog food is the story.
 
+**One gap the `.rt` port will hit first**: `library/std` has no process spawn — `process.rt`
+holds only `exit`, `id` and `ExitCode`, and GUIDE.md confirms std "can't start a process".
+`rattle add` must run `git ls-remote` and `git clone`. Two ways out, both on the ladder:
+an **FFI shim** (rung 0) for fork/exec, or `std::process::Command` becomes the ecosystem's
+first library addition (rung 1). Either way the finding stands: *the package manager is the
+first application that needs process spawn* — port it and the library grows with it.
+
 ### 3.6 The Bazel question (two sources of truth)
 
 Today `MODULE.bazel` is the only manifest. Decision: **`rattle.toml` becomes the source of

@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `rattle-pm check [FILES...]` — runs the prebuilt antt over every AnTT twin under
+  `specs/` (or named files), prints one receipt line per twin, and records the last
+  receipt in `rattle.toml`'s `[proof] checked` field. Locates the checker via
+  `$RATTLE_PM_ANN`, PATH, or `~/.local/bin/antt`. `--json`, `--quiet`, `--no-write`
+  flags; exit 1 when any twin is rejected, so CI can gate on it. The twin checks
+  first; the `.rt` code follows.
 - `rattle-pm proof-status [--json]` — the verdict table: what this project proved and what
   every locked dependency proved (`✓ proved` / `◌ partial` / `✗ unproved`), with the receipts
   (proved declarations, open items, axioms, checking toolchain). The one field no other

@@ -11,6 +11,7 @@ rattle.toml, BUILD.bazel, src/, specs/ and proofs/.
   rattle-pm install [--frozen]   resolve + fetch every dependency, write or verify rattle.lock
   rattle-pm path NAME            print where a locked package lives in the store
   rattle-pm proof-status [--json] render the verdict table: what proved what
+  rattle-pm check [FILES...]     run the prebuilt antt over the AnTT twins, record the receipt
 
 The store is .rattle/store/<name>@<rev>/ (override with RATTLE_PM_STORE). The lock pins the
 exact revision and the content hash of the fetched tree; `install --frozen` is the CI mode.
@@ -437,6 +438,78 @@ def cmd_proof_status(args):
         print(fmt(r))
 
 
+def find_antt():
+    """Locate the checker: $RATTLE_PM_ANN, then PATH, then the usual install spot."""
+    for cand in (os.environ.get("RATTLE_PM_ANN"),
+                 shutil.which("antt"),
+                 str(Path.home() / ".local/bin/antt")):
+        if cand and Path(cand).exists():
+            return cand
+    return None
+
+
+def cmd_check(args):
+    """Run the prebuilt antt over every AnTT twin in this package and record the
+    receipt in rattle.toml. The twin checks first; the .rt code follows."""
+    root = Path.cwd()
+    antt = find_antt()
+    if antt is None:
+        die("no antt binary found: set RATTLE_PM_ANN, put antt on PATH, or install "
+            "it to ~/.local/bin/antt (release: antt-v0.0.0)")
+    if args.files:
+        files = [Path(f) for f in args.files]
+    else:
+        specs = root / "specs"
+        if not specs.exists():
+            die("no specs/ in %s — twins live beside the code" % root)
+        files = sorted(p for p in specs.rglob("*.antt") if p.name != "Lib.antt")
+    if not files:
+        die("no .antt twins found under specs/ (Lib.antt files are wiring, not declarations)")
+
+    import datetime
+    today = datetime.date.today().isoformat()
+    receipts, failures = [], []
+    for f in files:
+        rel = f.relative_to(root) if f.is_relative_to(root) else f
+        p = subprocess.run([antt, "check", str(f)], capture_output=True, text=True)
+        out = (p.stdout + p.stderr).strip()
+        m = re.search(r"(\d+) declaration\(s\) admitted, (\d+) rejected, (\d+) with holes", out)
+        whole = re.search(r"(\d+) of (\d+) imported module\(s\) whole \((\d+) kernel item", out)
+        ok = p.returncode == 0 and m and m.group(2) == "0" and m.group(3) == "0"
+        if ok:
+            receipt = "%s: %s admitted, %s rejected, %s holes" % (
+                rel, m.group(1), m.group(2), m.group(3))
+            if whole:
+                receipt += "; %s/%s modules whole (%s kernel items)" % whole.groups()
+            receipts.append("%s — %s" % (today, receipt))
+            if not args.quiet:
+                print("rattle-pm: ✓ %s — %s" % (rel, receipt))
+        else:
+            failures.append((rel, out))
+            if not args.quiet:
+                print("rattle-pm: ✗ %s" % rel)
+                for line in out.splitlines()[:4]:
+                    print("    " + line)
+
+    if args.json:
+        import json as _json
+        print(_json.dumps({"antt": antt,
+                           "receipts": receipts,
+                           "failures": [str(r) for r, _ in failures]}, indent=2))
+    elif receipts and not args.no_write:
+        # Record the receipt in the manifest: what checked it, when, with what result.
+        m = read_manifest(root)
+        (m.setdefault("proof", {}))["checked"] = receipts[-1] if len(receipts) == 1 \
+            else "; ".join(r.split(" — ", 1)[1] for r in receipts)
+        (root / MANIFEST).write_text(dump_manifest(m))
+        if not args.quiet:
+            print("rattle-pm: receipt recorded in %s" % MANIFEST)
+    if failures and not args.quiet:
+        print("rattle-pm: %d twin%s rejected — see above" %
+              (len(failures), "s" if len(failures) > 1 else ""))
+    sys.exit(1 if failures else 0)
+
+
 def main():
     ap = argparse.ArgumentParser(prog="rattle-pm", description=__doc__.split("\n")[0])
     ap.add_argument("--version", action="version", version="rattle-pm " + VERSION)
@@ -464,6 +537,13 @@ def main():
     p = sub.add_parser("proof-status", help="render the verdict table (what proved what)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(fn=cmd_proof_status)
+
+    p = sub.add_parser("check", help="run the prebuilt antt over every AnTT twin")
+    p.add_argument("files", nargs="*", help="twin files (default: every *.antt under specs/)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--quiet", action="store_true", help="only the exit code matters")
+    p.add_argument("--no-write", action="store_true", help="don't record the receipt in rattle.toml")
+    p.set_defaults(fn=cmd_check)
 
     args = ap.parse_args()
     args.fn(args)
