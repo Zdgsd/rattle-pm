@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Design task for a registry-independent proof-evidence receipt, with separate states for manifest declarations, local checker runs and future signed attestations ([issue #4](https://github.com/Zdgsd/rattle-pm/issues/4)).
+
 ### Fixed
 
 - Package-tree hashes now use sorted POSIX-relative paths, length-framed path/content bytes, and the full 64-character SHA-256 digest. Git metadata is excluded; regression tests cover root independence, metadata exclusion, and path/content changes.
