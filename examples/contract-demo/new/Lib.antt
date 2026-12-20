@@ -1,0 +1,9 @@
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+
+-- v2: the precondition is WIDER (n < 200): every old input is still accepted.
+-- But the postcondition is WEAKENED to zero <= r: O2 must catch it.
+pub widen_req : (n : ℕ) → Type 0
+widen_req n = n < 200
+
+pub widen_ens : (n : ℕ) → (r : ℕ) → Type 0
+widen_ens n r = zero ≤ r

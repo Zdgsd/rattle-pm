@@ -1,0 +1,4 @@
+from Prim.Native.Nat use ℕ
+
+pub widen : (n : ℕ) → ℕ
+widen n = n

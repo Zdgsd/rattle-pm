@@ -1,0 +1,8 @@
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+
+-- The old contract: widen needs n < 100 and returns a value >= n.
+pub widen_req : (n : ℕ) → Type 0
+widen_req n = n < 100
+
+pub widen_ens : (n : ℕ) → (r : ℕ) → Type 0
+widen_ens n r = n ≤ r

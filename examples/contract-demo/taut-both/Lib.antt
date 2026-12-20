@@ -1,0 +1,7 @@
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, zero
+
+pub widen_req : (n : ℕ) → Type 0
+widen_req n = n < 200
+
+pub widen_ens : (n : ℕ) → (r : ℕ) → Type 0
+widen_ens n r = zero ≤ r

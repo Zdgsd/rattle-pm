@@ -1,0 +1,4 @@
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+
+pub widen_ens : (n : ℕ) → (r : ℕ) → Type 0
+widen_ens n r = n ≤ r

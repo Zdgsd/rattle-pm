@@ -83,6 +83,42 @@ $ buzztail proof-status            # the verdict table: what proved what
 | `audit` | Check the lock file against the index: present, live, `sha256` and size matching. Exits nonzero on anything needing attention. |
 | `proof-status [--json]` | Render the verdict table from `rattle.toml`'s `[proof]` receipts. |
 
+## `contract-diff` — the compatibility question
+
+SemVer says "major broke something," but not *which guarantee* broke or *why*.
+`contract-diff` answers it with proofs. Given an old and a new release folder,
+it reads each release's contract — a pair of predicates `<name>_req`
+(precondition) and `<name>_ens` (postcondition) — and, for every declaration
+both share, generates the two AnTT obligations a SemVer checker needs and
+checks them with `omega`:
+
+```console
+$ contract-diff old/ new/
+Shared contracts: widen
+
+  ✓ widen_o1           proved
+  ✗ widen_o2           unproved  — the goal fails, at `n` = 1, `r` = 0
+
+Upgrade verdict: BREAKING
+```
+
+- **O1 (precondition refinement).** Does the new release accept every input
+  the old one did? A widened precondition (`n < 100` → `n < 200`) proves; a
+  tightened one fails, with the counterexample antt finds.
+- **O2 (postcondition preservation).** Does a caller relying on the old
+  promise still get it? Weakening `n ≤ r` to `n ≤ r + 1` fails at `r = 0`.
+
+A declaration only in the new release is an addition, never a break; one only
+in the old is lost and makes the upgrade BREAKING. The `--json`/`--receipt`
+form binds the verdict to the sha256 of each version's `Lib.antt`, so a receipt
+is a record of what was judged, not a signed attestation.
+
+What v1 does *not* do: it reads only simple `(x : A)` binders over `ℕ` (a
+domain it doesn't recognise makes the obligation `incomplete`, not proved), and
+it checks that the new contract *refines* the old, not that either is
+meaningful — if both releases promise nothing, O2 passes vacuously. It answers
+"does the new refine the old," nothing more.
+
 ## One tool, two names
 
 `rattle-pm` and `buzztail` are **one tool**, not two products: the same package

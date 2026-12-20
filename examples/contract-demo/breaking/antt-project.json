@@ -1,0 +1,7 @@
+{
+  "name": "ContractDemo",
+  "native-extensions": [
+    "nat"
+  ],
+  "src": "."
+}
