@@ -192,7 +192,7 @@ def run(tree, crate, keep=False, only=None, only_target=None):
                                         "mutant": mname, "verdict": "NO-OP"})
                         continue
                     dest = mut_root / mid
-                    shutil.copytree(crate, dest)
+                    shutil.copytree(crate, dest, dirs_exist_ok=True)
                     rel = rt.relative_to(crate)
                     (dest / rel).write_text(mtext)
                     mlabel = label.replace("//%s" % crate_rel,

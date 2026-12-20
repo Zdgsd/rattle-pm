@@ -193,20 +193,28 @@ original), CAUGHT (the build fails), or NO-OP.
 Clauses are addressed by label, per REFERENCE.md: `fn.kind.label`, or
 `fn.kind.value` when unnamed.
 
-    contract-mutate-rt TREE CRATE [--keep] [--json] [--only FN]
+    contract-mutate-rt TREE CRATE [--keep] [--json] [--only FN] [--target T]
 
-Verified on two crates at 3237c14:
+Verified on the shipped crates at 3237c14 (222 mutants total):
 
 | crate | mutants | survived | caught | no-op |
 |---|---|---|---|---|
 | `tests/programs/by_hand/clauses` | 42 | 14 | 27 | 1 |
 | `examples/chunks` | 18 | 0 | 18 | 0 |
+| `examples/exprc` | 106 | 0 | 106 | 0 |
+| `examples/rounding` | 50 | 0 | 50 | 0 |
+| `examples/zlib` (`variants/faster/codec`) | 6 | 0 | 6 | 0 |
 
-The survivors are the interesting part: `wait.total_if { forever ≡ false }`
-survives a drop (the `while forever {}` body makes totality moot), and
-`halves.requires.small` survives a drop because no caller passes n ≥ 100. A
-surviving clause is either redundant at its use sites or pinned only by
-something outside the crate — both worth knowing.
+Every shipped example is fully pinned: 180 mutants, all caught. The only
+survivors are in the by_hand clause-kind showcase, and they are structural:
+`wait.total_if { forever ≡ false }` survives a drop because the `while
+forever {}` body makes totality moot, and `halves.requires.small` survives
+a drop because no caller passes n ≥ 100. A surviving clause is either
+redundant at its use sites or pinned only by something outside the crate.
+
+Crate families (ray_tracer, zlib) put their targets in sub-crates; `--target`
+picks one and the mutant scope follows it, so a family run mutates only that
+sub-crate's `.rt` files.
 
 ## One tool, two names
 
