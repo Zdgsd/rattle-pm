@@ -141,6 +141,29 @@ every old input, so O1 proves and the lost guarantee is invisible to the
 SemVer check. That is the contract-level twin of `Set::len` — a trivial
 change satisfies a nontrivial contract, and only a proof obligation notices.
 
+## `contract-census` — what shape are the guarantees?
+
+`contract-mutate` can only weaken a guarantee it understands, and "weaken"
+means something different for an equation (`result ≡ E`) than for a bound
+(`n ≤ r`). `contract-census` says what the shipped declarations actually
+carry: it walks every `.rt` file, extracts each block contract, and
+classifies every ensures body.
+
+Exact census over the tree at 3237c14 (75,524 ensures bodies):
+
+| shape | count | share | meaning |
+|---|---|---|---|
+| equation | 17,200 | 22% | `result ≡ E` — the strongest guarantee |
+| implication | 2,304 | 3% | hypothesis-style guarantee |
+| predicate | 15,820 | 20% | a relation among arguments |
+| bound | 1,978 | 2% | relational bound — contract-diff's shape |
+| absent | 38,222 | 50% | no ensures block at all |
+
+This confirms the applicability survey (#355) quantitatively: contract-diff's
+relational-bound model fits 2% of shipped ensures bodies; equations and
+predicates together are 42%. A shape-appropriate mutation harness has to know
+which guarantee it is weakening.
+
 ## One tool, two names
 
 `rattle-pm` and `buzztail` are **one tool**, not two products: the same package
