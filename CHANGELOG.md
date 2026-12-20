@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `buzztail` — the command half of the package manager (step 5 of
+  [rfcs/0000-packages.md](https://github.com/openrattleorg/rattle/blob/main/rfcs/0000-packages.md),
+  openrattleorg/rattle#405/#244), under the name on main:
+  - `buzztail pack [FOLDER]` — build `NAME-VERSION.zip` with the one top folder
+    Bazel expects and the `buzztail.json` at its root; print the `sha256` to
+    upload with the release. Synthesises a manifest from `rattle.toml` +
+    `BUILD.bazel` when none exists, names a package by its crate (a buzztail
+    name) not by its repo, and keeps build wiring out of the archive.
+  - `buzztail add URL` — download the archive (`https://` or `file:///`), check
+    its `sha256`, read the `buzztail.json` inside, write the `{version, url,
+    sha256}` entry. No lock file: Bazel fetches and checks at build time.
+  - `buzztail proof-status [--json]` — the verdict table.
 - Design task for a registry-independent proof-evidence receipt, with separate states for manifest declarations, local checker runs and future signed attestations ([issue #4](https://github.com/Zdgsd/rattle-pm/issues/4)).
 
 ### Fixed
