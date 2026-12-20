@@ -149,24 +149,25 @@ means something different for an equation (`result ≡ E`) than for a bound
 carry: it walks every `.rt` file, reads each block contract, and classifies
 every ensures clause.
 
-Exact census over the tree at 3237c14 (40,488 ensures clauses; 17,343 named,
-23,145 unnamed):
+Exact census over the tree at 3237c14 (49,029 ensures clauses; 22,972 named,
+26,057 unnamed):
 
 | shape | count | share | meaning |
 |---|---|---|---|
-| predicate | 20,041 | 49% | a relation among arguments |
-| equation | 15,400 | 38% | `result ≡ E` — the strongest guarantee |
-| implication | 2,903 | 7% | hypothesis-style guarantee |
-| bound | 2,144 | 5% | relational bound — contract-diff's shape |
+| predicate | 25,578 | 52% | a relation among arguments |
+| equation | 17,577 | 36% | `result ≡ E` — the strongest guarantee |
+| implication | 3,454 | 7% | hypothesis-style guarantee |
+| bound | 2,420 | 5% | relational bound — contract-diff's shape |
 
 The census also reads the clause kinds beyond requires/ensures:
-`panics_only_if` 9,433, `total_if` 8,360, `always` 137, `requires*`/`ensures*`
-(raw memory) 294, `canceled` 10 — per REFERENCE.md, a clause may be **named**
+`requires` 27,807, `panics_only_if` 9,765, `total_if` 8,563, `spec` 871,
+`ghost` 471, `always` 453, `requires*`/`ensures*` (raw memory) 1,212,
+`canceled` 13 — per REFERENCE.md, a clause may be **named**
 (`ensures sum { … }`, goal `returns-clause-sum`), and a fn may carry several.
 
 This confirms the applicability survey (#355) quantitatively: contract-diff's
 relational-bound model fits 5% of shipped ensures clauses; equations and
-predicates together are 87%. A shape-appropriate mutation harness has to know
+predicates together are 88%. A shape-appropriate mutation harness has to know
 which guarantee it is weakening, and must address named clauses by label, not
 by position.
 
@@ -178,6 +179,34 @@ by position.
 It is the first v2 tool — the step that lets contract-diff and
 contract-mutate read the dominant form instead of the `_req`/`_ens` shape
 none of the shipped examples use.
+
+## `contract-mutate-rt` — the prover verdicts each mutant
+
+`contract-mutate` (v1) asked a SemVer check whether a contract change was
+compatible. `contract-mutate-rt` asks the **prover**. It reads each clause of
+a crate's `.rt` contracts (via `contract-read`), generates two mutants per
+clause — `drop` (delete the clause) and `false` (replace the body with `⊥`) —
+copies the whole crate under `build/mutants/`, rebuilds with bazel, and
+reports SURVIVED (the mutant builds — the proof cannot tell it from the
+original), CAUGHT (the build fails), or NO-OP.
+
+Clauses are addressed by label, per REFERENCE.md: `fn.kind.label`, or
+`fn.kind.value` when unnamed.
+
+    contract-mutate-rt TREE CRATE [--keep] [--json] [--only FN]
+
+Verified on two crates at 3237c14:
+
+| crate | mutants | survived | caught | no-op |
+|---|---|---|---|---|
+| `tests/programs/by_hand/clauses` | 42 | 14 | 27 | 1 |
+| `examples/chunks` | 18 | 0 | 18 | 0 |
+
+The survivors are the interesting part: `wait.total_if { forever ≡ false }`
+survives a drop (the `while forever {}` body makes totality moot), and
+`halves.requires.small` survives a drop because no caller passes n ≥ 100. A
+surviving clause is either redundant at its use sites or pinned only by
+something outside the crate — both worth knowing.
 
 ## One tool, two names
 
