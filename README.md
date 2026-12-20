@@ -146,23 +146,38 @@ change satisfies a nontrivial contract, and only a proof obligation notices.
 `contract-mutate` can only weaken a guarantee it understands, and "weaken"
 means something different for an equation (`result ≡ E`) than for a bound
 (`n ≤ r`). `contract-census` says what the shipped declarations actually
-carry: it walks every `.rt` file, extracts each block contract, and
-classifies every ensures body.
+carry: it walks every `.rt` file, reads each block contract, and classifies
+every ensures clause.
 
-Exact census over the tree at 3237c14 (75,524 ensures bodies):
+Exact census over the tree at 3237c14 (40,488 ensures clauses; 17,343 named,
+23,145 unnamed):
 
 | shape | count | share | meaning |
 |---|---|---|---|
-| equation | 17,200 | 22% | `result ≡ E` — the strongest guarantee |
-| implication | 2,304 | 3% | hypothesis-style guarantee |
-| predicate | 15,820 | 20% | a relation among arguments |
-| bound | 1,978 | 2% | relational bound — contract-diff's shape |
-| absent | 38,222 | 50% | no ensures block at all |
+| predicate | 20,041 | 49% | a relation among arguments |
+| equation | 15,400 | 38% | `result ≡ E` — the strongest guarantee |
+| implication | 2,903 | 7% | hypothesis-style guarantee |
+| bound | 2,144 | 5% | relational bound — contract-diff's shape |
+
+The census also reads the clause kinds beyond requires/ensures:
+`panics_only_if` 9,433, `total_if` 8,360, `always` 137, `requires*`/`ensures*`
+(raw memory) 294, `canceled` 10 — per REFERENCE.md, a clause may be **named**
+(`ensures sum { … }`, goal `returns-clause-sum`), and a fn may carry several.
 
 This confirms the applicability survey (#355) quantitatively: contract-diff's
-relational-bound model fits 2% of shipped ensures bodies; equations and
-predicates together are 42%. A shape-appropriate mutation harness has to know
-which guarantee it is weakening.
+relational-bound model fits 5% of shipped ensures clauses; equations and
+predicates together are 87%. A shape-appropriate mutation harness has to know
+which guarantee it is weakening, and must address named clauses by label, not
+by position.
+
+## `contract-read` — read the dominant form
+
+`contract-read` turns each `.rt` block contract into a structured record:
+`fn`, parsed `params` (with `self` and destructuring patterns handled),
+`returns`, and every clause with its `kind`, `label`, `body`, and `shape`.
+It is the first v2 tool — the step that lets contract-diff and
+contract-mutate read the dominant form instead of the `_req`/`_ens` shape
+none of the shipped examples use.
 
 ## One tool, two names
 
