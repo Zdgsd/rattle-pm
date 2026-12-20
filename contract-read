@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+# Copyright 2026 Zdgsd
+# SPDX-License-Identifier: Apache-2.0
+"""contract-read — read `.rt` block contracts into structured records.
+
+The applicability survey (#355) found the dominant contract form is the
+`.rt` block contract: `requires { … }` / `ensures { … }` between a `fn`
+signature and its body. contract-diff and contract-mutate read a different
+shape (`<name>_req` / `<name>_ens` predicate pairs over ℕ), so neither can
+read the dominant form yet. This reader is the first step of v2: it turns
+each block contract into a structured record that downstream tools can act
+on.
+
+For every `fn` with a contract it extracts:
+
+  file, example     provenance
+  fn                declaration name
+  params            [{"name": …, "type": …}, …]  — `self` has type None;
+                    destructuring patterns are kept verbatim in `name`
+  returns           the declared return type
+  requires/ensures  the contract body, verbatim (multi-line preserved)
+  requires_shape /  equation | implication | predicate | bound | absent
+    ensures_shape   (same classifier contract-census uses)
+
+`always io { … }` blocks are read too, under `always`.
+
+  contract-read TREE [--json] [--fn NAME]
+
+Emits one JSON object per line by default; `--json` emits a single array.
+Shape classification is imported from contract-census, so the two tools can
+never drift.
+"""
+
+import argparse
+import importlib.util
+import json
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def _load_census():
+    # contract-census has no .py suffix, so importlib cannot infer a loader;
+    # pass SourceFileLoader explicitly.
+    from importlib.machinery import SourceFileLoader
+    loader = SourceFileLoader("contract_census", str(HERE / "contract-census"))
+    spec = importlib.util.spec_from_loader("contract_census", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+CENSUS = _load_census()
+
+# fn declaration, optional visibility. Group names: name, params, returns.
+FN_RE = re.compile(
+    r"\b(?P<vis>pub(?:\([^)]*\))?\s+)?fn\s+(?P<name>\w+)\s*\((?P<params>[^)]*)\)"
+    r"\s*(?:->\s*(?P<returns>[^\n{]+?))?\s*(?=\n|\{)")
+
+
+def split_top(text, sep=","):
+    """Split on `sep` at bracket depth 0 ((), [], <> all count)."""
+    out, depth, cur = [], 0, ""
+    pairs = {"(": ")", "[": "]", "<": ">"}
+    for ch in text:
+        if ch in "([{<":
+            depth += 1
+        elif ch in ")]}>":
+            depth -= 1
+        if ch == sep and depth == 0:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        out.append(cur)
+    return [p.strip() for p in out if p.strip()]
+
+
+def parse_params(raw):
+    """Parse an fn parameter list into structured records.
+
+    `self` gets type None. `name: Type` splits on the first top-level `:`.
+    Destructuring patterns (`[x, y, z]: [i16; 3]`) keep the pattern verbatim
+    in `name` — the reader records what is declared, it does not interpret it.
+    """
+    params = []
+    for p in split_top(raw):
+        if p == "self":
+            params.append({"name": "self", "type": None})
+            continue
+        # Split on the first top-level colon.
+        depth = 0
+        for i, ch in enumerate(p):
+            if ch in "([{<":
+                depth += 1
+            elif ch in ")]}>":
+                depth -= 1
+            elif ch == ":" and depth == 0 and i + 1 < len(p) and p[i + 1] != ":":
+                params.append({"name": p[:i].strip(), "type": p[i + 1:].strip()})
+                break
+        else:
+            params.append({"name": p, "type": None})
+    return params
+
+
+def read_contracts(rt_path, example=None):
+    """Read every block contract in one `.rt` file into records."""
+    text = rt_path.read_text()
+    records = []
+    for m in FN_RE.finditer(text):
+        rec = {
+            "file": str(rt_path),
+            "example": example,
+            "fn": m.group("name"),
+            "params": parse_params(m.group("params") or ""),
+            "returns": (m.group("returns") or "").strip() or None,
+        }
+        clauses, _ = CENSUS.read_fn_clauses(text, m.end())
+        for cl in clauses:
+            cl["shape"] = CENSUS.classify(cl["body"])
+        if clauses:
+            rec["clauses"] = clauses
+            records.append(rec)
+    return records
+
+
+def read_tree(tree):
+    """Walk `tree` for `.rt` files; return all contract records."""
+    out = []
+    for rt in sorted(Path(tree).rglob("*.rt")):
+        parts = rt.parts
+        example = None
+        for i, p in enumerate(parts):
+            if p == "examples" and i + 1 < len(parts):
+                example = parts[i + 1]
+                break
+        try:
+            out.extend(read_contracts(rt, example))
+        except Exception:
+            continue
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="contract-read")
+    ap.add_argument("tree", nargs="?", default="/home/ubuntu/rattle-src/rattle",
+                    help="directory to walk for .rt files")
+    ap.add_argument("--json", action="store_true",
+                    help="emit one JSON array instead of JSON Lines")
+    ap.add_argument("--fn", help="filter to one declaration name")
+    args = ap.parse_args()
+
+    records = read_tree(args.tree)
+    if args.fn:
+        records = [r for r in records if r["fn"] == args.fn]
+
+    if args.json:
+        print(json.dumps(records, indent=2))
+    else:
+        for rec in records:
+            print(json.dumps(rec))
+
+
+if __name__ == "__main__":
+    main()

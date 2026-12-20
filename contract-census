@@ -7,8 +7,7 @@ contract-diff reads one shape: `<name>_req` / `<name>_ens` predicate pairs over
 ℕ. The applicability survey (#355) found that no shipped declaration uses it.
 This tool says what the shipped declarations *do* use.
 
-It walks `.rt` files, extracts every block contract (`requires { … }` /
-`ensures { … }` between a `fn` signature and its body), and classifies each
+It walks `.rt` files, reads every block contract, and classifies each clause
 body by shape:
 
   ensures { result ≡ E }                 equation       — an equation is the
@@ -20,11 +19,17 @@ body by shape:
   ensures { a ≤ b }                       bound           — a relational bound
   requires { a < n × b < m }              bound           — chained bounds
 
+Per REFERENCE.md a clause may be **named** (`ensures sum { … }`, goal
+`returns-clause-sum`) or unnamed (`.ensures.value`), and a fn may carry several
+clauses of several kinds (`always io`, `total_if`, `panics_only_if`,
+`canceled`, `requires*`/`ensures*`). The scanner reads all of them; the census
+reports the ensures shapes and the named/unnamed split.
+
 The census is the prerequisite for shape-appropriate mutation: contract-mutate
 can only weaken a guarantee it understands, and "weaken" means something
 different for an equation (`result ≡ E`) than for a bound (`n ≤ r`).
 
-  contract-census TREE [--json] [--antt TREE]
+  contract-census TREE [--json]
 
 TREE is a directory to walk (default: the Rattle checkout). Reports per-example
 counts of each shape, plus the total.
@@ -39,26 +44,66 @@ from pathlib import Path
 # A `fn` declaration, possibly with pub / pub(crate) / crate visibility.
 FN_RE = re.compile(r"\b(?:pub(?:\([^)]*\))?\s+)?fn\s+(?P<name>\w+)\s*\(")
 
+# A clause: keyword, optional name, then `{ … }`. Kinds per REFERENCE.md.
+# `requires*` / `ensures*` (raw memory) carry a trailing star.
+CLAUSE_RE = re.compile(
+    r"\b(?P<kind>requires\*?|ensures\*?|always|total_if|panics_only_if|canceled)"
+    r"\s+(?:(?P<label>\w+)\s*)?\{")
+
+
+def read_fn_clauses(text, pos):
+    """Read clause blocks starting at `pos` (just past a fn signature's `(`).
+
+    Returns (clauses, body_start). A clause is `keyword [name] { … }`; the fn
+    body is the first `{` that is not part of a clause. Stops at the body, so
+    clauses never bleed into a later fn's contract.
+    """
+    clauses = []
+    i = pos
+    n = len(text)
+    while i < n:
+        while i < n and text[i] in " \t\n\r":
+            i += 1
+        if i >= n:
+            break
+        if text[i] == "{":
+            return clauses, i
+        m = CLAUSE_RE.match(text, i)
+        if m:
+            j = m.end()  # just past the opening brace
+            depth = 1
+            while j < n and depth > 0:
+                if text[j] == "{":
+                    depth += 1
+                elif text[j] == "}":
+                    depth -= 1
+                j += 1
+            clauses.append({"kind": m.group("kind"),
+                            "label": m.group("label"),
+                            "body": text[m.end():j - 1].strip()})
+            i = j
+        else:
+            i += 1  # unexpected text (e.g. a `where` clause); skip a char
+    return clauses, None
+
 
 def find_contracts(text):
     """Extract every block contract from a `.rt` file.
 
-    Returns a list of dicts: {fn, requires, ensures}. Brace matching, so
-    multi-line bodies are handled. A contract with only one of the two blocks
-    still counts (the missing half is None).
+    Returns a list of dicts: {fn, clauses:[{kind,label,body}, …]}.
     """
     out = []
     for m in FN_RE.finditer(text):
-        name = m.group("name")
-        # Scan forward from the signature for `requires {` / `ensures {`.
-        tail = text[m.end():]
-        req, ens = _extract_block(tail, "requires"), _extract_block(tail, "ensures")
-        out.append({"fn": name, "requires": req, "ensures": ens})
+        clauses, _ = read_fn_clauses(text, m.end())
+        out.append({"fn": m.group("name"), "clauses": clauses})
     return out
 
 
 def _extract_block(tail, keyword):
-    """Find `keyword { … }` and return the braced body, or None."""
+    """Find `keyword { … }` and return the braced body, or None.
+
+    Kept for callers that want a single block by keyword (no name, first only).
+    """
     m = re.search(r"\b%s\s*\{" % keyword, tail)
     if not m:
         return None
@@ -77,7 +122,7 @@ def _extract_block(tail, keyword):
 
 
 def classify(body):
-    """Classify one contract body into a shape.
+    """Classify one clause body into a shape.
 
     Order matters: strip leading quantifier binders `(x : T) →` first, so a
     quantified equation is an equation, not an implication. Then:
@@ -108,10 +153,15 @@ def classify(body):
 
 
 def census(tree):
-    """Walk `tree` for `.rt` files; return {example: {shape: count}} + totals."""
+    """Walk `tree` for `.rt` files.
+
+    Returns (per_example, totals) where totals counts ensures-clause shapes and
+    the named/unnamed split.
+    """
     per_example = {}
     totals = {"equation": 0, "implication": 0, "predicate": 0, "bound": 0,
-              "absent": 0}
+              "named": 0, "unnamed": 0}
+    kinds = {}
     for rt in sorted(Path(tree).rglob("*.rt")):
         # Group by the example directory (the path component under examples/).
         parts = rt.parts
@@ -127,13 +177,20 @@ def census(tree):
         except Exception:
             continue
         for c in contracts:
-            for side in ("requires", "ensures"):
-                shape = classify(c[side])
-                slot = per_example.setdefault(example, {}).setdefault(side, {})
-                slot[shape] = slot.get(shape, 0) + 1
-                if side == "ensures":
+            for cl in c["clauses"]:
+                kind = cl["kind"]
+                kinds[kind] = kinds.get(kind, 0) + 1
+                if kind in ("ensures", "ensures*"):
+                    shape = classify(cl["body"])
+                    slot = per_example.setdefault(example, {}).setdefault(
+                        "ensures", {})
+                    slot[shape] = slot.get(shape, 0) + 1
                     totals[shape] = totals.get(shape, 0) + 1
-    return per_example, totals
+                    if cl["label"]:
+                        totals["named"] += 1
+                    else:
+                        totals["unnamed"] += 1
+    return per_example, totals, kinds
 
 
 def main():
@@ -143,34 +200,41 @@ def main():
     ap.add_argument("--json", action="store_true", help="emit the census as JSON")
     args = ap.parse_args()
 
-    per_example, totals = census(args.tree)
+    per_example, totals, kinds = census(args.tree)
 
     if args.json:
         print(json.dumps({"tree": str(Path(args.tree).resolve()),
                           "per_example": per_example,
-                          "ensures_totals": totals}, indent=2))
+                          "ensures_totals": totals,
+                          "clause_kinds": kinds}, indent=2))
         return
 
     print("Contract census — %s" % args.tree)
     print()
-    shapes = ["equation", "implication", "predicate", "bound", "absent"]
-    header = "%-14s %8s %8s %8s %8s %8s" % ("example", *shapes)
+    shapes = ["equation", "implication", "predicate", "bound"]
+    header = "%-14s %8s %8s %8s %8s" % ("example", *shapes)
     print(header)
     print("-" * len(header))
     for example in sorted(per_example):
         row = per_example[example].get("ensures", {})
         cells = [str(row.get(s, 0)) for s in shapes]
-        print("%-14s %8s %8s %8s %8s %8s" % (example, *cells))
+        print("%-14s %8s %8s %8s %8s" % (example, *cells))
     print("-" * len(header))
-    print("%-14s %8s %8s %8s %8s %8s" % ("TOTAL",
-                                          *[str(totals.get(s, 0)) for s in shapes]))
+    print("%-14s %8s %8s %8s %8s" % (
+        "TOTAL", *[str(totals.get(s, 0)) for s in shapes]))
     print()
-    total = sum(totals.values())
-    print("Ensures bodies: %d total." % total)
-    for s in ["equation", "implication", "predicate", "bound"]:
+    total = totals["equation"] + totals["implication"] + totals["predicate"] \
+        + totals["bound"]
+    print("Ensures clauses: %d total (%d named, %d unnamed)." % (
+        total, totals["named"], totals["unnamed"]))
+    for s in shapes:
         n = totals.get(s, 0)
         if total:
             print("  %-12s %4d  (%d%%)" % (s, n, 100 * n // total))
+    print()
+    print("Clause kinds:")
+    for kind in sorted(kinds):
+        print("  %-16s %d" % (kind, kinds[kind]))
 
 
 if __name__ == "__main__":
