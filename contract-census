@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+# Copyright 2026 Zdgsd
+# SPDX-License-Identifier: Apache-2.0
+"""contract-census — count and classify the contracts the shipped examples carry.
+
+contract-diff reads one shape: `<name>_req` / `<name>_ens` predicate pairs over
+ℕ. The applicability survey (#355) found that no shipped declaration uses it.
+This tool says what the shipped declarations *do* use.
+
+It walks `.rt` files, extracts every block contract (`requires { … }` /
+`ensures { … }` between a `fn` signature and its body), and classifies each
+body by shape:
+
+  ensures { result ≡ E }                 equation       — an equation is the
+                                                           strongest guarantee
+  ensures { P → Q }                       implication     — a hypothesis-style
+                                                           guarantee
+  ensures { R a b c }                     predicate       — a relation among
+                                                           arguments
+  ensures { a ≤ b }                       bound           — a relational bound
+  requires { a < n × b < m }              bound           — chained bounds
+
+The census is the prerequisite for shape-appropriate mutation: contract-mutate
+can only weaken a guarantee it understands, and "weaken" means something
+different for an equation (`result ≡ E`) than for a bound (`n ≤ r`).
+
+  contract-census TREE [--json] [--antt TREE]
+
+TREE is a directory to walk (default: the Rattle checkout). Reports per-example
+counts of each shape, plus the total.
+"""
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+# A `fn` declaration, possibly with pub / pub(crate) / crate visibility.
+FN_RE = re.compile(r"\b(?:pub(?:\([^)]*\))?\s+)?fn\s+(?P<name>\w+)\s*\(")
+
+
+def find_contracts(text):
+    """Extract every block contract from a `.rt` file.
+
+    Returns a list of dicts: {fn, requires, ensures}. Brace matching, so
+    multi-line bodies are handled. A contract with only one of the two blocks
+    still counts (the missing half is None).
+    """
+    out = []
+    for m in FN_RE.finditer(text):
+        name = m.group("name")
+        # Scan forward from the signature for `requires {` / `ensures {`.
+        tail = text[m.end():]
+        req, ens = _extract_block(tail, "requires"), _extract_block(tail, "ensures")
+        out.append({"fn": name, "requires": req, "ensures": ens})
+    return out
+
+
+def _extract_block(tail, keyword):
+    """Find `keyword { … }` and return the braced body, or None."""
+    m = re.search(r"\b%s\s*\{" % keyword, tail)
+    if not m:
+        return None
+    start = m.end()
+    depth = 1
+    i = start
+    while i < len(tail) and depth > 0:
+        if tail[i] == "{":
+            depth += 1
+        elif tail[i] == "}":
+            depth -= 1
+        i += 1
+    if depth != 0:
+        return None
+    return tail[start:i - 1].strip()
+
+
+def classify(body):
+    """Classify one contract body into a shape.
+
+    Order matters: strip leading quantifier binders `(x : T) →` first, so a
+    quantified equation is an equation, not an implication. Then:
+      top-level `≡`            → equation
+      proposition `→`          → implication
+      `≤` or `<`               → bound
+      otherwise (a relation)   → predicate
+    """
+    if body is None:
+        return "absent"
+    b = body.strip()
+    # Strip leading quantifier binders `(name : Type) →` (one or more).
+    while True:
+        m = re.match(r"^\([A-Za-z_][\w]*\s*:\s*[^)]*\)\s*→\s*", b)
+        if not m:
+            break
+        b = b[m.end():]
+    # Equation: a top-level `≡` that is not inside a binder.
+    if "≡" in b:
+        return "equation"
+    # Implication: a proposition followed by `→`.
+    if re.search(r"→", b):
+        return "implication"
+    # Bound: relational ordering.
+    if re.search(r"[≤<]", b):
+        return "bound"
+    return "predicate"
+
+
+def census(tree):
+    """Walk `tree` for `.rt` files; return {example: {shape: count}} + totals."""
+    per_example = {}
+    totals = {"equation": 0, "implication": 0, "predicate": 0, "bound": 0,
+              "absent": 0}
+    for rt in sorted(Path(tree).rglob("*.rt")):
+        # Group by the example directory (the path component under examples/).
+        parts = rt.parts
+        example = None
+        for i, p in enumerate(parts):
+            if p == "examples" and i + 1 < len(parts):
+                example = parts[i + 1]
+                break
+        if example is None:
+            example = "(library)"
+        try:
+            contracts = find_contracts(rt.read_text())
+        except Exception:
+            continue
+        for c in contracts:
+            for side in ("requires", "ensures"):
+                shape = classify(c[side])
+                slot = per_example.setdefault(example, {}).setdefault(side, {})
+                slot[shape] = slot.get(shape, 0) + 1
+                if side == "ensures":
+                    totals[shape] = totals.get(shape, 0) + 1
+    return per_example, totals
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="contract-census")
+    ap.add_argument("tree", nargs="?", default="/home/ubuntu/rattle-src/rattle",
+                    help="directory to walk for .rt files")
+    ap.add_argument("--json", action="store_true", help="emit the census as JSON")
+    args = ap.parse_args()
+
+    per_example, totals = census(args.tree)
+
+    if args.json:
+        print(json.dumps({"tree": str(Path(args.tree).resolve()),
+                          "per_example": per_example,
+                          "ensures_totals": totals}, indent=2))
+        return
+
+    print("Contract census — %s" % args.tree)
+    print()
+    shapes = ["equation", "implication", "predicate", "bound", "absent"]
+    header = "%-14s %8s %8s %8s %8s %8s" % ("example", *shapes)
+    print(header)
+    print("-" * len(header))
+    for example in sorted(per_example):
+        row = per_example[example].get("ensures", {})
+        cells = [str(row.get(s, 0)) for s in shapes]
+        print("%-14s %8s %8s %8s %8s %8s" % (example, *cells))
+    print("-" * len(header))
+    print("%-14s %8s %8s %8s %8s %8s" % ("TOTAL",
+                                          *[str(totals.get(s, 0)) for s in shapes]))
+    print()
+    total = sum(totals.values())
+    print("Ensures bodies: %d total." % total)
+    for s in ["equation", "implication", "predicate", "bound"]:
+        n = totals.get(s, 0)
+        if total:
+            print("  %-12s %4d  (%d%%)" % (s, n, 100 * n // total))
+
+
+if __name__ == "__main__":
+    main()
