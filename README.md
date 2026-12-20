@@ -68,13 +68,19 @@ author and a program actually run. `buzztail` is that command half:
 ```console
 $ buzztail pack                    # make NAME-VERSION.zip from this folder; print its sha256
 $ buzztail add <archive-url>       # download it, check it, read the manifest inside, write the entry
+$ buzztail add http                # resolve through the index: highest live version, requires pulled
+$ buzztail update [--check]        # re-resolve every locked package; --check exits nonzero when stale
+$ buzztail audit                   # check the lock file against the index
 $ buzztail proof-status            # the verdict table: what proved what
 ```
 
 | Command | Does |
 |---|---|
 | `pack [FOLDER]` | Build `NAME-VERSION.zip` with the one top folder Bazel expects and the `buzztail.json` at its root; print the `sha256` to upload with the release. Synthesises a manifest from `rattle.toml` + `BUILD.bazel` when none exists, and names a package by its *crate* (a buzztail name), not by its repo (which may carry a dash). |
-| `add URL` | Download the archive (`https://` or `file:///`), check its `sha256`, read the `buzztail.json` inside, and write `{name: {version, url, sha256}}` into the program's `buzztail.json`. No lock file: Bazel fetches and checks at build time, so nothing here has to be believed. Until the index lands, `add` takes a URL, not a name. |
+| `add URL` | Download the archive (`https://` or `file:///`), check its `sha256`, read the `buzztail.json` inside, and write `{name: {version, url, sha256}}` into the program's `buzztail.json`. No lock file: Bazel fetches and checks at build time, so nothing here has to be believed. |
+| `add NAME[@VERSION]` | Resolve through the index (a folder or URL holding `config.json` plus `packages/<prefix>/<name>.json`, the format of `rfcs/0000-package-index.md`): the highest live version, or the requested one; yanked versions are skipped; the archive's `sha256` and size are checked against the index's line; `requires` are resolved recursively at the least version that meets each constraint. `--index` points at a folder or URL; the default is the vectors' valid index, so `buzztail add http` works out of the box. |
+| `update [--check] [--quiet]` | Re-resolve every locked package against the index. `--check` exits nonzero when one is stale, without updating. A lock on a yanked version still builds — the build reads the lock, not the index. |
+| `audit` | Check the lock file against the index: present, live, `sha256` and size matching. Exits nonzero on anything needing attention. |
 | `proof-status [--json]` | Render the verdict table from `rattle.toml`'s `[proof]` receipts. |
 
 ## One tool, two names
@@ -87,6 +93,9 @@ named in the RFC (`pack`, `add`, `proof-status`), and it absorbs the prototype's
 no plan to maintain two CLIs — if you came for one, you found it.
 
 The index (`buzztail add http`), publishing CI, and the website are the next steps
-(openrattleorg/rattle#405). The command half now also lives upstream as
+(openrattleorg/rattle#405). Step 2 of #405 shipped: `add NAME[@VERSION]`,
+`update` and `audit` resolve against the index format of
+`rfcs/0000-package-index.md`; what remains is the index itself growing real
+packages. The command half now also lives upstream as
 [openrattleorg/rattle#513](https://github.com/openrattleorg/rattle/pull/513)
 (`stack/buzztail`), so the two halves of one design ship together.

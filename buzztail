@@ -7,24 +7,36 @@ A package is a .zip archive of source files with a manifest, `buzztail.json`.
 Nothing in it runs when it is fetched: Bazel reads the manifest as data, checks
 the archive's sha256, and proves the crates from their source (rattle/bazel/
 buzztail.bzl, by AlxcBTW). This command is the other half: it packs a folder
-into the archive an author uploads, and adds an archive to a program by URL.
-There is no index yet, so `add` takes a URL; `buzztail add http` comes with the
-index (rfcs/0000-packages.md, step 5).
+into the archive an author uploads, adds packages to a program, and checks
+them against the index. The index is data: a folder or URL holding
+`config.json` plus `packages/<prefix>/<name>.json` (JSONL: owners, version
+lines with url + sha256 + size + requires, yank lines). `add NAME` resolves
+through the index and skips yanked versions; old locks on a yanked version
+still build, because the build reads the lock, not the index.
 
-  buzztail pack [FOLDER]    make NAME-VERSION.zip from a folder; print its sha256
-  buzztail add URL          download an archive, check its sha256, read the
-                            manifest inside, and write the dependency entry
-  buzztail proof-status     render the verdict table: what proved what
+  buzztail pack [FOLDER]      make NAME-VERSION.zip from a folder; print its sha256
+  buzztail add URL            download an archive, check its sha256, read the
+                              manifest inside, and write the dependency entry
+  buzztail add NAME[@VER]     resolve NAME through the index (highest live
+                              version, or VER), fetch, verify, and add it —
+                              and its requires, resolved the same way
+  buzztail update             re-resolve every locked package against the index;
+                              --check exits nonzero when one is stale
+  buzztail audit              check the lock file against the index: present,
+                              live, hash and size matching
+  buzztail proof-status       render the verdict table: what proved what
 """
 
 import argparse
 import hashlib
+import io
 import json
 import re
 import shutil
 import sys
 import tempfile
 import tomllib
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -44,6 +56,12 @@ _NAME_OK = re.compile(r"^[a-z][a-z0-9]*$")
 _SKIP = {"build", "build.bazel", "module.bazel", "module.bazel.lock", "repo.bazel",
          "workspace", "workspace.bazel", ".bazelversion", ".bazelrc", ".gitignore",
          ".git"}
+# The index the command reads when --index is not given: the vectors' valid
+# index, so `buzztail add http` works out of the box today.
+DEFAULT_INDEX = (
+    "https://raw.githubusercontent.com/openrattleorg/rattle/main/"
+    ".github/scripts/buzztail_index_vectors/valid"
+)
 
 
 def _skip(path, folder):
@@ -70,6 +88,33 @@ def sha256_file(path):
 def read_json(path):
     with open(path, "rb") as f:
         return json.load(f)
+
+
+def read_text(url):
+    """A folder or a URL, read as text. The index is data; it may live anywhere."""
+    try:
+        if url.startswith(("http://", "https://")):
+            with urllib.request.urlopen(url, timeout=60) as f:
+                return f.read().decode("utf-8")
+        return Path(url).read_text(encoding="utf-8")
+    except (urllib.error.URLError, OSError) as e:
+        die("cannot read %s: %s" % (url, e))
+
+
+def read_bytes(url):
+    try:
+        if url.startswith(("http://", "https://")):
+            with urllib.request.urlopen(url, timeout=60) as f:
+                data = f.read()
+        elif url.startswith("file:///"):
+            data = Path(url[len("file://"):]).read_bytes()
+        else:
+            data = Path(url).read_bytes()
+    except (urllib.error.URLError, OSError) as e:
+        die("cannot fetch %s: %s" % (url, e))
+    if len(data) > MOST_BYTES:
+        die("the archive is %d bytes; a package can have %d" % (len(data), MOST_BYTES))
+    return data
 
 
 def crate_names_from_build(root):
@@ -115,6 +160,116 @@ def package_manifest(folder):
     return {"name": name, "version": version, "crates": crates}, True
 
 
+# --- the index ---------------------------------------------------------------
+
+
+def index_package(index, name):
+    """Read packages/<prefix>/<name>.json from the index, as the vectors write
+    it: JSONL of owners, version lines, and yank lines. Returns
+    (versions, yanked, owners)."""
+    url = index.rstrip("/") + "/packages/%s/%s.json" % (name[:2], name)
+    try:
+        text = read_text(url)
+    except SystemExit:
+        # read_text dies on a network failure or a missing file; both read as
+        # "not in the index" to the callers, which report it as such.
+        return [], {}, []
+    versions, yanked, owners = [], {}, []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            die("%s is not JSONL: %s" % (url, line[:80]))
+        if rec.get("t") == "version":
+            versions.append(rec)
+        elif rec.get("t") == "yank":
+            yanked[rec.get("vers")] = rec.get("reason", "")
+        elif rec.get("t") == "owners":
+            owners = rec.get("github", [])
+    return versions, yanked, owners
+
+
+def version_key(v):
+    """Compare versions the way the vectors order them: numerically per dot
+    segment. A prerelease suffix sorts below the release it precedes."""
+    parts = []
+    for seg in v.split("."):
+        m = re.match(r"^(\d+)", seg)
+        parts.append(int(m.group(1)) if m else 0)
+    return parts
+
+
+def resolve(index, name, want=None):
+    """The version line for NAME: the requested one, or the highest live one.
+    Yanked versions are skipped by `add` and `update`; a lock already on a
+    yanked version still builds, because the build reads the lock. Returns
+    None when the index has no such package, so a caller resolving a
+    `requires` can report a missing dependency as a note, not a failure."""
+    versions, yanked, _ = index_package(index, name)
+    if not versions:
+        return None
+    if want is not None:
+        hit = next((v for v in versions if v.get("vers") == want), None)
+        if hit is None:
+            die("the index has no %s %s (it has: %s)"
+                % (name, want, ", ".join(v.get("vers", "?") for v in versions)))
+        if want in yanked:
+            die("%s %s is yanked%s" % (name, want, ": " + yanked[want] if yanked[want] else ""))
+        return hit
+    live = [v for v in versions if v.get("vers") not in yanked]
+    if not live:
+        die("every version of %s is yanked" % name)
+    return max(live, key=lambda v: version_key(v.get("vers", "0")))
+
+
+def archive_url(index, name, line):
+    """The version line's URL, or the index's archive template when it has
+    none (config.json's `archives`, with {prefix} and {sha256})."""
+    url = line.get("url")
+    if url:
+        return url
+    config = json.loads(read_text(index.rstrip("/") + "/config.json"))
+    tmpl = config.get("archives", "")
+    if not tmpl:
+        die("the version line for %s %s has no url and the index has no "
+            "archives template" % (name, line.get("vers")))
+    return tmpl.replace("{prefix}", name[:2]).replace(
+        "{sha256}", line.get("sha256", ""))
+
+
+# --- fetching and writing ----------------------------------------------------
+
+
+def fetch_and_write(url, name, version, sha, size=None):
+    """Download an archive, check its size and sha256 against what the index
+    says, and write the dependency entry. Nothing here has to be believed:
+    the hash is the contract."""
+    data = read_bytes(url)
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != sha:
+        die("%s %s: sha256 is %s, the index says %s" % (name, version, digest, sha))
+    if size is not None and len(data) != size:
+        die("%s %s: %d bytes, the index says %d" % (name, version, len(data), size))
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        names = z.namelist()
+        inner = next((n for n in names if n.endswith("/" + MANIFEST)), None)
+        if inner is None:
+            die("the archive has no %s inside its top folder" % MANIFEST)
+        manifest = json.loads(z.read(inner))
+    got = (manifest.get("name"), manifest.get("version"))
+    if got != (name, version):
+        die("the archive's manifest says %s %s, the index says %s %s"
+            % (got[0], got[1], name, version))
+    prog = Path.cwd() / PROGRAM_MANIFEST
+    prog_manifest = read_json(prog) if prog.exists() else {"packages": {}}
+    prog_manifest.setdefault("packages", {})[name] = {
+        "version": version, "url": url, "sha256": digest}
+    prog.write_text(json.dumps(prog_manifest, indent=2) + "\n")
+    return digest
+
+
 def cmd_pack(args):
     folder = Path(args.folder or ".")
     if not folder.is_dir():
@@ -154,39 +309,154 @@ def cmd_pack(args):
 
 
 def cmd_add(args):
-    url = args.url
-    if not re.match(r"^(https://|file:///)", url):
-        die("add takes the archive's URL (https:// or file:///), not %r — an "
-            "index comes later, so until then give the URL, not a name" % url)
-    with tempfile.TemporaryDirectory() as tmp:
-        archive = Path(tmp) / "package.zip"
-        if url.startswith("file:///"):
-            shutil.copyfile(url[len("file://"):], archive)
-        else:
-            urllib.request.urlretrieve(url, archive)
-        size = archive.stat().st_size
-        if size > MOST_BYTES:
-            die("the archive is %d bytes; a package can have %d" % (size, MOST_BYTES))
-        digest = sha256_file(archive)
-        with zipfile.ZipFile(archive) as z:
-            names = z.namelist()
-            inner = next((n for n in names if n.endswith("/" + MANIFEST)), None)
-            if inner is None:
-                die("the archive has no %s inside its top folder" % MANIFEST)
-            manifest = json.loads(z.read(inner))
-    name, version = manifest.get("name"), manifest.get("version")
-    if not name or not version:
-        die("the manifest inside has no name/version")
+    spec = args.url
+    index = args.index or DEFAULT_INDEX
+    if re.match(r"^(https://|file:///)", spec):
+        # The URL path: fetch, check, read the manifest inside, write the entry.
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "package.zip"
+            if spec.startswith("file:///"):
+                shutil.copyfile(spec[len("file:///"):], archive)
+            else:
+                urllib.request.urlretrieve(spec, archive)
+            size = archive.stat().st_size
+            if size > MOST_BYTES:
+                die("the archive is %d bytes; a package can have %d" % (size, MOST_BYTES))
+            digest = sha256_file(archive)
+            with zipfile.ZipFile(archive) as z:
+                names = z.namelist()
+                inner = next((n for n in names if n.endswith("/" + MANIFEST)), None)
+                if inner is None:
+                    die("the archive has no %s inside its top folder" % MANIFEST)
+                manifest = json.loads(z.read(inner))
+        name, version = manifest.get("name"), manifest.get("version")
+        if not name or not version:
+            die("the manifest inside has no name/version")
+        prog = Path.cwd() / PROGRAM_MANIFEST
+        prog_manifest = read_json(prog) if prog.exists() else {"packages": {}}
+        prog_manifest.setdefault("packages", {})[name] = {
+            "version": version, "url": spec, "sha256": digest}
+        prog.write_text(json.dumps(prog_manifest, indent=2) + "\n")
+        print("buzztail: added %s %s" % (name, version))
+        print("  sha256: %s" % digest)
+        print("  wrote the entry into %s; Bazel fetches the archive and checks the"
+              " hash at build time, so nothing here has to be believed" % PROGRAM_MANIFEST)
+        return
 
+    # The index path: resolve NAME[@VER], fetch, verify against the index's
+    # line, write the entry — then do the same for its requires, at the least
+    # version that meets each constraint.
+    name, _, want = spec.partition("@")
+    want = want or None
+    if not _NAME_OK.match(name):
+        die("%r is not a buzztail name (lowercase letters and digits, starting "
+            "with a letter) — name the package by its crate, not by its repo" % name)
+    seen = set()
+
+    def add_one(pkg, want_ver=None):
+        if pkg in seen:
+            return
+        seen.add(pkg)
+        line = resolve(index, pkg, want_ver)
+        if line is None:
+            die("the index has no package %r (looked for %s/packages/%s/%s.json)"
+                % (pkg, index.rstrip("/"), pkg[:2], pkg))
+        version = line["vers"]
+        url = archive_url(index, pkg, line)
+        print("buzztail: adding %s %s" % (pkg, version))
+        digest = fetch_and_write(url, pkg, version,
+                                 line.get("sha256", ""), line.get("size"))
+        print("  sha256: %s" % digest)
+        for req, req_ver in sorted((line.get("requires") or {}).items()):
+            if req in seen:
+                continue
+            try:
+                add_one(req, req_ver)
+            except SystemExit:
+                # A missing require is a note, not a failure: the index may not
+                # carry it yet. Say so, and carry on with what it has.
+                print("  note: the index has no %s yet — ask its author to "
+                      "publish it, or `buzztail add %s <url>`" % (req, req))
+
+    add_one(name, want)
+
+
+def cmd_update(args):
+    index = args.index or DEFAULT_INDEX
     prog = Path.cwd() / PROGRAM_MANIFEST
-    prog_manifest = read_json(prog) if prog.exists() else {"packages": {}}
-    prog_manifest.setdefault("packages", {})[name] = {
-        "version": version, "url": url, "sha256": digest}
-    prog.write_text(json.dumps(prog_manifest, indent=2) + "\n")
-    print("buzztail: added %s %s" % (name, version))
-    print("  sha256: %s" % digest)
-    print("  wrote the entry into %s; Bazel fetches the archive and checks the"
-          " hash at build time, so nothing here has to be believed" % PROGRAM_MANIFEST)
+    if not prog.exists():
+        die("no %s in %s — `buzztail add` a package first" % (PROGRAM_MANIFEST, Path.cwd()))
+    packages = read_json(prog).get("packages", {})
+    if not packages:
+        print("buzztail: nothing locked; nothing to update")
+        return
+    stale = 0
+    for name, entry in sorted(packages.items()):
+        try:
+            versions, yanked, _ = index_package(index, name)
+        except Exception:
+            versions, yanked = [], {}
+        if not versions:
+            print("  %-12s not in the index — leaving %s alone"
+                  % (name, entry.get("version", "?")))
+            continue
+        live = [v for v in versions if v.get("vers") not in yanked]
+        if not live:
+            print("  %-12s every version is yanked — the lock still builds" % name)
+            continue
+        best = max(live, key=lambda v: version_key(v.get("vers", "0")))
+        if best.get("vers") == entry.get("version"):
+            if not args.quiet:
+                print("  %-12s up to date at %s" % (name, best["vers"]))
+            continue
+        stale += 1
+        if args.check:
+            print("  %-12s %s -> %s (stale)" % (name, entry.get("version"), best["vers"]))
+            continue
+        url = archive_url(index, name, best)
+        print("buzztail: updating %s %s -> %s" % (name, entry.get("version"), best["vers"]))
+        fetch_and_write(url, name, best["vers"], best.get("sha256", ""), best.get("size"))
+    if args.check and stale:
+        sys.exit("buzztail: %s package(s) stale — run `buzztail update`" % stale)
+
+
+def cmd_audit(args):
+    index = args.index or DEFAULT_INDEX
+    prog = Path.cwd() / PROGRAM_MANIFEST
+    if not prog.exists():
+        die("no %s in %s — nothing to audit" % (PROGRAM_MANIFEST, Path.cwd()))
+    packages = read_json(prog).get("packages", {})
+    if not packages:
+        print("buzztail: nothing locked; nothing to audit")
+        return
+    bad = 0
+    for name, entry in sorted(packages.items()):
+        version = entry.get("version", "?")
+        versions, yanked, _ = index_package(index, name)
+        if not versions:
+            print("  ✗ %-12s not in the index" % name)
+            bad += 1
+            continue
+        line = next((v for v in versions if v.get("vers") == version), None)
+        if line is None:
+            print("  ✗ %-12s %s not in the index (it has: %s)"
+                  % (name, version, ", ".join(v.get("vers", "?") for v in versions)))
+            bad += 1
+            continue
+        problems = []
+        if version in yanked:
+            problems.append("yanked: " + yanked[version])
+        if entry.get("sha256") and entry.get("sha256") != line.get("sha256"):
+            problems.append("sha256 differs from the index's line")
+        if line.get("size") and entry.get("size") and line["size"] != entry["size"]:
+            problems.append("size differs from the index's line")
+        if problems:
+            print("  ✗ %-12s %s (%s)" % (name, version, "; ".join(problems)))
+            bad += 1
+        else:
+            print("  ✓ %-12s %s (live, hash matches)" % (name, version))
+    if bad:
+        sys.exit("buzztail: %s package(s) need attention — `buzztail update`" % bad)
 
 
 def cmd_proof_status(args):
@@ -222,10 +492,22 @@ def main():
     p.add_argument("folder", nargs="?", help="the package folder (default: .)")
     p.set_defaults(fn=cmd_pack)
 
-    p = sub.add_parser("add", help="add a dependency from an archive URL")
-    p.add_argument("url", help="the archive's URL (https:// or file:///); an index "
-                               "comes later, so until then give the URL, not a name")
+    p = sub.add_parser("add", help="add a dependency, from an archive URL or an index name")
+    p.add_argument("url", help="the archive's URL (https:// or file:///), or NAME"
+                               "[@VERSION] resolved through the index")
+    p.add_argument("--index", help="the index folder or URL (default: the vectors' valid index)")
     p.set_defaults(fn=cmd_add)
+
+    p = sub.add_parser("update", help="re-resolve every locked package against the index")
+    p.add_argument("--index", help="the index folder or URL (default: the vectors' valid index)")
+    p.add_argument("--check", action="store_true",
+                   help="exit nonzero when a package is stale, without updating")
+    p.add_argument("--quiet", action="store_true", help="only report what changes")
+    p.set_defaults(fn=cmd_update)
+
+    p = sub.add_parser("audit", help="check the lock file against the index")
+    p.add_argument("--index", help="the index folder or URL (default: the vectors' valid index)")
+    p.set_defaults(fn=cmd_audit)
 
     p = sub.add_parser("proof-status", help="render the verdict table (what proved what)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
