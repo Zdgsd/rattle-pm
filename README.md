@@ -77,7 +77,16 @@ $ buzztail proof-status            # the verdict table: what proved what
 | `add URL` | Download the archive (`https://` or `file:///`), check its `sha256`, read the `buzztail.json` inside, and write `{name: {version, url, sha256}}` into the program's `buzztail.json`. No lock file: Bazel fetches and checks at build time, so nothing here has to be believed. Until the index lands, `add` takes a URL, not a name. |
 | `proof-status [--json]` | Render the verdict table from `rattle.toml`'s `[proof]` receipts. |
 
+## One tool, two names
+
+`rattle-pm` and `buzztail` are **one tool**, not two products: the same package
+manager at two stages of the RFC. `rattle-pm` is the lockfile-first prototype
+(`new`, `install --frozen`, `path`, `check`); `buzztail` is the command half
+named in the RFC (`pack`, `add`, `proof-status`), and it absorbs the prototype's
+`add`/`proof-status` under the buzztail shape. The name on main wins. There is
+no plan to maintain two CLIs — if you came for one, you found it.
+
 The index (`buzztail add http`), publishing CI, and the website are the next steps
-(openrattleorg/rattle#405). `rattle-pm` stays as the earlier, fuller prototype (`new`,
-`install --frozen`, `path`, `check`); the name on main wins, and this command absorbs its
-`add`/`proof-status` under the buzztail shape.
+(openrattleorg/rattle#405). The command half now also lives upstream as
+[openrattleorg/rattle#513](https://github.com/openrattleorg/rattle/pull/513)
+(`stack/buzztail`), so the two halves of one design ship together.
