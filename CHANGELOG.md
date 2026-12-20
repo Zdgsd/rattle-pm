@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     sha256}` entry. No lock file: Bazel fetches and checks at build time.
   - `buzztail proof-status [--json]` — the verdict table.
 - Design task for a registry-independent proof-evidence receipt, with separate states for manifest declarations, local checker runs and future signed attestations ([issue #4](https://github.com/Zdgsd/rattle-pm/issues/4)).
+- `docs/receipt-format.md` — the receipt schema v1 answer to issue #4: what must be hashed (tree hash + per-spec hashes), the checker/toolchain data needed to reproduce (identity, version, binary sha256, library revisions, argv incl. holes), the registry-neutral field set, and the missing/stale/mismatched states. Proof *objects* ship with the package; a signature is the wrong primitive for a proof language. Includes the injectivity-encoder companion proof, with the honest headline ("machine-proved encoding", not "collision-resistant hash").
 
 ### Fixed
 
