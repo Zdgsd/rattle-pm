@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+# Copyright 2026 Zdgsd
+# SPDX-License-Identifier: Apache-2.0
+"""contract-mutate — contract mutation testing for Rattle packages (#355).
+
+Socialpranker mutates implementations and asks which changes the verifier
+rejects. This mutates *contracts* and asks the same question one level up:
+can we remove a guarantee without breaking downstream proofs? Can we replace
+a meaningful guarantee with a tautology? Which guarantees does the SemVer
+check actually see?
+
+Given a version folder (antt-project.json + Lib.antt with `<name>_req` /
+`<name>_ens` contracts), contract-mutate generates six mutants per contract,
+runs `contract-diff old mutant` on each, and classifies the result:
+
+  caught    — contract-diff says BREAKING: the mutation is visible
+  survived  — contract-diff says COMPATIBLE: the SemVer check cannot see it
+  flagged   — v1 needs a human (documented limits)
+  skipped   — the mutation did not apply to this contract's shape
+
+Mutant set (per contract; bound mutations derive from the contract's own
+bound, so they are real mutations on any shape):
+  delete-ens     remove the postcondition entirely
+  delete-req     remove the precondition entirely
+  weaken-ens     n ≤ r  →  n ≤ r + 1        (guarantee weakened by one)
+  tighten-req    n < K  →  n < K−150        (inputs silently dropped)
+  weaken-req     n < K  →  n < K+100        (guarantee weakened)
+  tautology-ens  n ≤ r  →  zero ≤ r         (guarantee replaced by nothing)
+
+The headline this experiment exists to test: weakening a precondition
+survives the SemVer check — the new release still accepts every old input,
+so O1 proves, and the lost guarantee is invisible. That is the contract-level
+twin of Socialpranker's `Set::len` finding: a trivial change satisfies a
+nontrivial contract, and only a proof obligation notices.
+"""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REQUIRE_RE = re.compile(r"^pub\s+(?P<name>[A-Za-z_][\w-]*)\s*:\s*(?P<body>.+)$")
+
+
+def die(msg):
+    sys.exit("contract-mutate: %s" % msg)
+
+
+def find_contracts(lib_text):
+    """{name: {"req": body, "ens": body}} for every contract in a Lib.antt."""
+    reqs, ens = {}, {}
+    for line in lib_text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("pub "):
+            continue
+        m = REQUIRE_RE.match(stripped)
+        if not m:
+            continue
+        name, body = m.group("name"), m.group("body")
+        if name.endswith("_req"):
+            reqs[name[: -len("_req")]] = body
+        elif name.endswith("_ens"):
+            ens[name[: -len("_ens")]] = body
+    out = {}
+    for name in sorted(set(reqs) | set(ens)):
+        out[name] = {"req": reqs.get(name), "ens": ens.get(name)}
+    return out
+
+
+class Shape:
+    """Where one contract's signature and clause live in a Lib.antt."""
+
+    def __init__(self, lib_text, name):
+        self.lines = lib_text.splitlines()
+        self.sig_req = self.sig_ens = self.clause_req = self.clause_ens = None
+        self.clause_req_prefix = self.clause_ens_prefix = None
+        self.import_idx = None
+        for i, line in enumerate(self.lines):
+            stripped = line.strip()
+            if stripped.startswith("from Prim.Native.Nat use"):
+                self.import_idx = i
+            m = re.match(r"^pub %s_req\s*:" % re.escape(name), stripped)
+            if m:
+                self.sig_req = i
+            m = re.match(r"^pub %s_ens\s*:" % re.escape(name), stripped)
+            if m:
+                self.sig_ens = i
+            m = re.match(r"^(%s_req\s+\S+\s*=\s*)(.+)$" % re.escape(name), stripped)
+            if m:
+                self.clause_req = i
+                self.clause_req_prefix = m.group(1)
+            m = re.match(r"^(%s_ens\s+\S+\s+\S+\s*=\s*)(.+)$" % re.escape(name), stripped)
+            if m:
+                self.clause_ens = i
+                self.clause_ens_prefix = m.group(1)
+
+    def clause_rhs(self, idx):
+        return re.match(r"^.*=\s*(.+)$", self.lines[idx].strip()).group(1).strip()
+
+
+def _ensure_import(lines, shape, token):
+    """Add `token` to the Nat import line if the contract does not have it."""
+    if shape.import_idx is None:
+        return
+    imp = lines[shape.import_idx].strip()
+    if re.search(r"(?<![◌\w])%s(?![◌\w])" % re.escape(token), imp):
+        return
+    lines[shape.import_idx] = re.sub(
+        r"^(from Prim\.Native\.Nat use\s+)(.+)$",
+        lambda m: m.group(1) + m.group(2).rstrip().rstrip(",") + ", " + token,
+        imp)
+
+
+def apply_mutation(shape, name, kind):
+    """Return the mutant Lib.antt text for one mutation kind, or None.
+
+    Mutations touch BOTH the signature and the clause body: the signature
+    binds the types, the clause holds the guarantee. A mutation that only
+    touched one half would not typecheck.
+    """
+    lines = list(shape.lines)
+
+    def drop(idx):
+        if idx is not None:
+            lines[idx] = ""
+
+    def set_clause(idx, prefix, rhs):
+        lines[idx] = prefix + rhs
+
+    if kind == "delete-ens":
+        drop(shape.sig_ens)
+        drop(shape.clause_ens)
+    elif kind == "delete-req":
+        drop(shape.sig_req)
+        drop(shape.clause_req)
+    elif kind == "weaken-ens":
+        if shape.clause_ens is None:
+            return None
+        rhs = shape.clause_rhs(shape.clause_ens)
+        set_clause(shape.clause_ens, shape.clause_ens_prefix, rhs + " + 1")
+        # The mutant introduces `+`; the base contract may not import it.
+        _ensure_import(lines, shape, "◌+◌")
+    elif kind == "tautology-ens":
+        if shape.clause_ens is None:
+            return None
+        set_clause(shape.clause_ens, shape.clause_ens_prefix, "zero ≤ r")
+        # `zero` must be in scope; the base contract may not import it.
+        _ensure_import(lines, shape, "zero")
+    elif kind in ("tighten-req", "weaken-req"):
+        if shape.clause_req is None:
+            return None
+        rhs = shape.clause_rhs(shape.clause_req)
+        m = re.match(r"^(.*<\s*)(\d+)(\s*)$", rhs)
+        if not m:
+            return None
+        cur = int(m.group(2))
+        # Derive the new bound from the contract's own bound, so the mutation
+        # is a real one on any contract shape: tighten drops inputs,
+        # weaken accepts more.
+        new_bound = str(max(1, cur - 150)) if kind == "tighten-req" else str(cur + 100)
+        set_clause(shape.clause_req, shape.clause_req_prefix,
+                   m.group(1) + new_bound + m.group(3))
+    else:
+        return None
+
+    out = "\n".join(l for l in lines if l != "").strip() + "\n"
+    return out if out.strip() else None
+
+
+def run_contract_diff(old_dir, new_dir, antt):
+    r = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve().parent / "contract-diff"),
+         old_dir, new_dir, "--antt", antt],
+        capture_output=True, text=True, timeout=300)
+    return r.returncode, r.stdout + r.stderr
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="contract-mutate")
+    ap.add_argument("version", help="the version folder to mutate (Lib.antt + antt-project.json)")
+    ap.add_argument("--antt", default="antt", help="the antt executable")
+    ap.add_argument("--json", action="store_true", help="emit the report as JSON")
+    args = ap.parse_args()
+
+    lib = Path(args.version) / "Lib.antt"
+    if not lib.exists():
+        die("no Lib.antt in %s" % args.version)
+    lib_text = lib.read_text()
+    found = find_contracts(lib_text)
+    if not found:
+        die("no <name>_req / <name>_ens contracts found in %s" % args.version)
+
+    kinds = ["delete-ens", "delete-req", "weaken-ens",
+             "tighten-req", "weaken-req", "tautology-ens"]
+
+    results = {}
+    for name in sorted(found):
+        shape = Shape(lib_text, name)
+        for kind in kinds:
+            mutant_text = apply_mutation(shape, name, kind)
+            key = "%s.%s" % (name, kind)
+            if mutant_text is None:
+                results[key] = {"verdict": "skipped",
+                                "detail": "mutation did not apply to this contract shape"}
+                continue
+            def _norm(t):
+                return "\n".join(l for l in t.splitlines() if l.strip())
+            if _norm(mutant_text) == _norm(lib_text):
+                results[key] = {"verdict": "skipped",
+                                "detail": "mutation is a no-op on this contract"}
+                continue
+            with tempfile.TemporaryDirectory(prefix="contract-mutate-") as tmp:
+                mutant_dir = Path(tmp)
+                (mutant_dir / "Lib.antt").write_text(mutant_text)
+                (mutant_dir / "antt-project.json").write_text(json.dumps(
+                    {"name": "ContractMutate", "native-extensions": ["nat"],
+                     "src": "."}, indent=2))
+                rc, out = run_contract_diff(args.version, str(mutant_dir), args.antt)
+            if "BREAKING" in out:
+                status = "caught"
+            elif "COMPATIBLE" in out:
+                status = "survived"
+            else:
+                status = "flagged"
+            m = re.search(r"(the goal fails[^\n]*)", out)
+            detail = m.group(1).strip() if m else ""
+            results[key] = {"verdict": status, "detail": detail}
+
+    report = {
+        "schema": 1,
+        "kind": "contract-mutations",
+        "version": {"path": str(Path(args.version).resolve()),
+                    "contracts": sorted(found)},
+        "mutations": results,
+        "summary": {
+            "caught": sum(1 for r in results.values() if r["verdict"] == "caught"),
+            "survived": sum(1 for r in results.values() if r["verdict"] == "survived"),
+            "flagged": sum(1 for r in results.values() if r["verdict"] == "flagged"),
+            "skipped": sum(1 for r in results.values() if r["verdict"] == "skipped"),
+        },
+        "checker": {"identity": "antt via contract-diff", "argv": [args.antt]},
+    }
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print("Contract mutations on %s" % args.version)
+        print()
+        for key in sorted(results):
+            r = results[key]
+            mark = {"caught": "✗", "survived": "→", "flagged": "?", "skipped": "-"}[r["verdict"]]
+            line = "  %s %-28s %-9s" % (mark, key, r["verdict"])
+            if r.get("detail"):
+                line += "  — %s" % r["detail"][:80]
+            print(line)
+        print()
+        s = report["summary"]
+        print("Summary: %d caught, %d survived, %d flagged, %d skipped"
+              % (s["caught"], s["survived"], s["flagged"], s["skipped"]))
+        if s["survived"]:
+            print()
+            print("Survivors are the finding: the SemVer check cannot see them.")
+            print("A weakened guarantee satisfies a nontrivial contract.")
+
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

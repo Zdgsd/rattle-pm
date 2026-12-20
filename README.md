@@ -119,6 +119,28 @@ it checks that the new contract *refines* the old, not that either is
 meaningful — if both releases promise nothing, O2 passes vacuously. It answers
 "does the new refine the old," nothing more.
 
+## `contract-mutate` — contract mutation testing
+
+Socialpranker's mutation experiment (#355) mutates implementations.
+`contract-mutate` mutates *contracts*: for each contract it generates six
+mutants (delete/weaken/tighten the precondition, delete/weaken/tautologise
+the postcondition), runs `contract-diff old mutant` on each, and classifies
+caught / survived / skipped. The first finding, on the demo contracts:
+
+```
+  ✗ widen.delete-ens             caught
+  ✗ widen.delete-req             caught
+  ✗ widen.tautology-ens          caught     — the goal fails, at `n` = 1, `r` = 0
+  ✗ widen.tighten-req            caught     — the goal fails, at `n` = 50
+  ✗ widen.weaken-ens             caught     — the goal fails, at `n` = 1, `r` = 0
+  → widen.weaken-req             survived
+```
+
+Weakening a precondition is the only survivor: the new release still accepts
+every old input, so O1 proves and the lost guarantee is invisible to the
+SemVer check. That is the contract-level twin of `Set::len` — a trivial
+change satisfies a nontrivial contract, and only a proof obligation notices.
+
 ## One tool, two names
 
 `rattle-pm` and `buzztail` are **one tool**, not two products: the same package
