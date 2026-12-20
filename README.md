@@ -54,3 +54,30 @@ The proof-evidence receipt needs design review before implementation ([issue #4]
 
 Python ≥ 3.11, git, nothing else. The real CLI will live in the compiler (`cli/rattle/src/`),
 written in Rattle — this prototype validates the format and workflow first.
+
+---
+
+## `buzztail` — the command half
+
+[rfcs/0000-packages.md](https://github.com/openrattleorg/rattle/blob/main/rfcs/0000-packages.md)
+names the package manager **Buzztail** and splits it in two: the *fetch half* inside Bazel
+(`rattle/bazel/buzztail.bzl`, by @AlxcBTW) reads a package's manifest as data, checks the
+archive's `sha256`, and proves the crates from their source; the *command half* is what an
+author and a program actually run. `buzztail` is that command half:
+
+```console
+$ buzztail pack                    # make NAME-VERSION.zip from this folder; print its sha256
+$ buzztail add <archive-url>       # download it, check it, read the manifest inside, write the entry
+$ buzztail proof-status            # the verdict table: what proved what
+```
+
+| Command | Does |
+|---|---|
+| `pack [FOLDER]` | Build `NAME-VERSION.zip` with the one top folder Bazel expects and the `buzztail.json` at its root; print the `sha256` to upload with the release. Synthesises a manifest from `rattle.toml` + `BUILD.bazel` when none exists, and names a package by its *crate* (a buzztail name), not by its repo (which may carry a dash). |
+| `add URL` | Download the archive (`https://` or `file:///`), check its `sha256`, read the `buzztail.json` inside, and write `{name: {version, url, sha256}}` into the program's `buzztail.json`. No lock file: Bazel fetches and checks at build time, so nothing here has to be believed. Until the index lands, `add` takes a URL, not a name. |
+| `proof-status [--json]` | Render the verdict table from `rattle.toml`'s `[proof]` receipts. |
+
+The index (`buzztail add http`), publishing CI, and the website are the next steps
+(openrattleorg/rattle#405). `rattle-pm` stays as the earlier, fuller prototype (`new`,
+`install --frozen`, `path`, `check`); the name on main wins, and this command absorbs its
+`add`/`proof-status` under the buzztail shape.
