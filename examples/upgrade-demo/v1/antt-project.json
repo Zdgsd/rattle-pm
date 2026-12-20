@@ -1,0 +1,12 @@
+{
+  "name": "VUpgrade",
+  "src": ".",
+  "mounts": {
+    "Rattle": "/home/ubuntu/workspace/rattle-fork/rattle/library",
+    "RattleGenerated": "/home/ubuntu/workspace/rattle-fork/rattle/logic/generated",
+    "RattleSpecs": "/home/ubuntu/workspace/rattle-fork/rattle/logic/specs",
+    "native": "/home/ubuntu/workspace/rattle-fork/antt/lib/native",
+    "std": "/home/ubuntu/workspace/rattle-fork/antt/lib"
+  },
+  "native-extensions": ["nat", "char", "string", "list"]
+}

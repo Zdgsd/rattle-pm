@@ -1,0 +1,14 @@
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use List, [], ◌++◌, ◌∷◌
+from Rattle.agent.types use message-Part as Part, Text
+
+-- v1: text_of returns the concatenation of Text parts, in order.
+abbrev pub text_of : List Part → List ℕ
+text_of [] = []
+text_of (Text s ∷ rest) = s ++ text_of rest
+text_of (_ ∷ rest) = text_of rest
+
+pub first_text : List Part → List ℕ
+first_text [] = []
+first_text (Text s ∷ _) = s
+first_text (_ ∷ rest) = first_text rest

@@ -1,0 +1,18 @@
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use List, [], ◌++◌, ◌∷◌
+from Rattle.agent.types use message-Part as Part, Text
+from std.Option use Option, some, none
+
+-- v1's guarantee, restated: text_of concatenates every Text part, in order.
+abbrev pub text_of : List Part → List ℕ
+text_of [] = []
+text_of (Text s ∷ rest) = s ++ text_of rest
+text_of (_ ∷ rest) = text_of rest
+
+-- v2 SILENTLY WEAKENS the guarantee: only the first Text part, and an empty
+-- message has no result at all. The version number says compatible; the
+-- contract says BREAKING.
+pub first_text : List Part → Option (List ℕ)
+first_text [] = none
+first_text (Text s ∷ _) = some s
+first_text (_ ∷ rest) = first_text rest

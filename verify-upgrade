@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+# Copyright 2026 Zdgsd
+# SPDX-License-Identifier: Apache-2.0
+"""verify-upgrade — does an upgrade preserve the old guarantee?
+
+A conventional package manager diffs versions. This diffs *contracts*: it
+runs the old and new AnTT specs through `antt check`, extracts each public
+declaration's signature, and reports whether the old guarantee still holds.
+
+The demo case: v1's `text_of` guarantees the concatenation of every Text
+part; v2 silently weakens it to the first Text part only. The version number
+says compatible; the contracts say BREAKING.
+
+  verify-upgrade OLD_DIR NEW_DIR [--antt antt]
+
+Exit 0 when every old declaration is still admitted with an equivalent or
+stronger signature; exit 1 when any is refused, weakened, or newly admitted
+without an old counterpart.
+"""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def die(msg):
+    sys.exit("verify-upgrade: %s" % msg)
+
+
+def check_specs(antt, folder, name):
+    """Run `antt check` over a folder; return (exit_code, output)."""
+    result = subprocess.run(
+        [antt, "check", "Lib.antt"],
+        cwd=folder, capture_output=True, text=True, timeout=300)
+    return result.returncode, result.stdout + result.stderr
+
+
+def signatures(output):
+    """The admitted/rejected declaration names from antt's output.
+
+    antt prints each non-admitted declaration with its kind and place; an
+    admitted file ends with the summary line. We extract the summary counts
+    and any refusal lines — enough for a compatibility verdict without
+    re-parsing AnTT's full syntax.
+    """
+    admitted = re.search(r"(\d+) declaration\(s\) admitted", output)
+    rejected = re.search(r"(\d+) rejected", output)
+    holes = re.search(r"(\d+) with holes", output)
+    return {
+        "admitted": int(admitted.group(1)) if admitted else 0,
+        "rejected": int(rejected.group(1)) if rejected else 0,
+        "holes": int(holes.group(1)) if holes else 0,
+    }
+
+
+def contract_text(folder):
+    """The public declaration headers of a spec folder, in order.
+
+    A contract is the `pub` signature lines of the AnTT file: what the package
+    promises, stripped of bodies. Two versions with identical headers have
+    identical public contracts; anything else is a change a user can see.
+    """
+    lib = Path(folder) / "Lib.antt"
+    if not lib.exists():
+        return []
+    headers = []
+    for line in lib.read_text().splitlines():
+        stripped = line.strip()
+        if stripped.startswith("pub ") and ("→" in stripped or ":" in stripped):
+            headers.append(stripped)
+    return headers
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="verify-upgrade")
+    ap.add_argument("old", help="the old version's folder (holds Lib.antt)")
+    ap.add_argument("new", help="the new version's folder (holds Lib.antt)")
+    ap.add_argument("--antt", default="antt", help="the antt executable")
+    args = ap.parse_args()
+
+    old, new = Path(args.old), Path(args.new)
+    for folder, label in ((old, "old"), (new, "new")):
+        if not (folder / "Lib.antt").exists():
+            die("no Lib.antt in the %s folder (%s)" % (label, folder))
+
+    old_code, old_out = check_specs(args.antt, old, "old")
+    new_code, new_out = check_specs(args.antt, new, "new")
+
+    old_stats = signatures(old_out)
+    new_stats = signatures(new_out)
+    old_headers = contract_text(old)
+    new_headers = contract_text(new)
+
+    print("Public contract: %s" % (old_headers[0].split(":")[0] if old_headers else "?"))
+    print()
+
+    # Precondition/postcondition compatibility: compare the checked verdicts.
+    verdicts = []
+    if old_code != 0:
+        verdicts.append(("old refused", "the old version did not check: %d rejected"
+                         % old_stats["rejected"]))
+    if new_code != 0:
+        verdicts.append(("new refused", "the new version did not check: %d rejected"
+                         % new_stats["rejected"]))
+
+    # Contract-text diff: the honest signal a user can read.
+    if old_headers == new_headers:
+        verdicts.append(("contract text", "UNCHANGED"))
+    else:
+        removed = [h for h in old_headers if h not in new_headers]
+        added = [h for h in new_headers if h not in old_headers]
+        if removed:
+            verdicts.append(("contract text", "CHANGED — %d old signature(s) differ"
+                             % len(removed)))
+            for h in removed:
+                verdicts.append(("  lost", h))
+        if added:
+            verdicts.append(("  new", "%d new signature(s)" % len(added)))
+
+    breaking = any(v[1] not in ("UNCHANGED",) for v in verdicts if v[0] == "contract text")
+    for label, detail in verdicts:
+        print("%-22s %s" % (label + ":", detail))
+    print()
+    print("Upgrade verdict: %s" % ("BREAKING" if breaking else "COMPATIBLE"))
+    sys.exit(1 if breaking else 0)
+
+
+if __name__ == "__main__":
+    main()

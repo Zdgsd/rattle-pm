@@ -1,0 +1,24 @@
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use List, [], ◌++◌, ◌∷◌
+from Rattle.agent.types use message-Part as Part, Text
+
+-- v1's guarantee, restated: text_of concatenates every Text part, in order.
+abbrev pub text_of : List Part → List ℕ
+text_of [] = []
+text_of (Text s ∷ rest) = s ++ text_of rest
+text_of (_ ∷ rest) = text_of rest
+
+pub first_text : List Part → List ℕ
+first_text [] = []
+first_text (Text s ∷ _) = s
+first_text (_ ∷ rest) = first_text rest
+
+-- The helper v3 changes: reverse_parts now stands ABOVE text_of' (declaration
+-- order matters in AnTT), and text_of' is a NEW declaration whose body walks
+-- the list from the right. The old contract text is IDENTICAL.
+abbrev pub reverse_parts : List Part → List Part
+reverse_parts [] = []
+reverse_parts (p ∷ rest) = reverse_parts rest ++ (p ∷ [])
+
+abbrev pub text_of' : List Part → List ℕ
+text_of' parts = text_of (reverse_parts parts)
