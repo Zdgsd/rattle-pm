@@ -195,7 +195,7 @@ Clauses are addressed by label, per REFERENCE.md: `fn.kind.label`, or
 
     contract-mutate-rt TREE CRATE [--keep] [--json] [--only FN] [--target T]
 
-Verified on the shipped crates at 3237c14 (222 mutants total):
+Verified on the shipped crates at 3237c14 (288 mutants total):
 
 | crate | mutants | survived | caught | no-op |
 |---|---|---|---|---|
@@ -203,9 +203,10 @@ Verified on the shipped crates at 3237c14 (222 mutants total):
 | `examples/chunks` | 18 | 0 | 18 | 0 |
 | `examples/exprc` | 106 | 0 | 106 | 0 |
 | `examples/rounding` | 50 | 0 | 50 | 0 |
+| `examples/ray_tracer` (`plain/plain`) | 66 | 0 | 66 | 0 |
 | `examples/zlib` (`variants/faster/codec`) | 6 | 0 | 6 | 0 |
 
-Every shipped example is fully pinned: 180 mutants, all caught. The only
+Every shipped example is fully pinned: 246 mutants, all caught. The only
 survivors are in the by_hand clause-kind showcase, and they are structural:
 `wait.total_if { forever ≡ false }` survives a drop because the `while
 forever {}` body makes totality moot, and `halves.requires.small` survives
