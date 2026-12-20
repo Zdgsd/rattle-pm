@@ -85,9 +85,31 @@ def apply_false(text, cl):
 
 
 def bazel_target_name(crate):
-    build = crate / "BUILD.bazel"
-    m = re.search(r'name\s*=\s*"([^"]+)"', build.read_text())
-    return m.group(1) if m else None
+    """Find the bazel target for a crate.
+
+    Prefers a `rattle_library` in the crate's own BUILD.bazel. If the root
+    BUILD.bazel has none (crate families like ray_tracer/zlib put targets in
+    subdirectories), collects every rattle_library target under the crate;
+    returns (name, None) when unambiguous, (None, candidates) otherwise.
+    """
+    root_build = crate / "BUILD.bazel"
+    if root_build.exists():
+        m = re.search(r"rattle_library\(\s*name\s*=\s*\"([^\"]+)\"",
+                      root_build.read_text())
+        if m:
+            return m.group(1), None
+    candidates = []
+    for build in sorted(crate.rglob("BUILD.bazel")):
+        if "tests" in build.relative_to(crate).parts:
+            continue
+        for m in re.finditer(r"rattle_library\(\s*name\s*=\s*\"([^\"]+)\"",
+                             build.read_text()):
+            rel = build.relative_to(crate).parent
+            label = str(rel / m.group(1)) if str(rel) != "." else m.group(1)
+            candidates.append(label)
+    if len(candidates) == 1:
+        return candidates[0], None
+    return None, candidates
 
 
 def _sanitize(s):
@@ -112,17 +134,29 @@ def bazel_build(tree, label, timeout=600):
     return False, tail[-1] if tail else "build failed"
 
 
-def run(tree, crate, keep=False, only=None):
+def run(tree, crate, keep=False, only=None, only_target=None):
     tree = Path(tree)
     crate = Path(crate)
     if not crate.is_absolute():
         crate = tree / crate
-    target = bazel_target_name(crate)
-    if not target:
-        return {"error": "no name in %s" % (crate / "BUILD.bazel")}
+    target, candidates = bazel_target_name(crate)
+    if only_target:
+        target = only_target
+    if target is None:
+        if candidates:
+            return {"error": "crate family — pick one: " + ", ".join(candidates),
+                    "candidates": candidates}
+        return {"error": "no rattle_library target found in %s" % crate}
 
-    # Sanity: the original must build.
-    ok, err = bazel_build(tree, "//%s:%s" % (crate.relative_to(tree), target))
+    # Sanity: the original must build. A family target "dir/name" lives in
+    # the sub-package: label //CRATE/dir:name, not //CRATE:dir/name.
+    crate_rel = crate.relative_to(tree)
+    if "/" in target:
+        sub, name = target.rsplit("/", 1)
+        label = "//%s/%s:%s" % (crate_rel, sub, name)
+    else:
+        label = "//%s:%s" % (crate_rel, target)
+    ok, err = bazel_build(tree, label)
     if not ok:
         return {"error": "original crate does not build: %s" % err,
                 "original": "FAILED"}
@@ -134,7 +168,13 @@ def run(tree, crate, keep=False, only=None):
 
     records = []
     n = 0
-    for rt in sorted(crate.rglob("*.rt")):
+    # Scope: if the target is a sub-package (crate family), mutate only that
+    # sub-crate's .rt files; otherwise mutate the whole crate.
+    scope = crate
+    if "/" in target:
+        sub = target.rsplit("/", 1)[0]  # e.g. "plain" for "plain/plain"
+        scope = crate / sub
+    for rt in sorted(scope.rglob("*.rt")):
         for rec in CREAD.read_contracts(rt):
             if only and rec["fn"] != only:
                 continue
@@ -155,8 +195,11 @@ def run(tree, crate, keep=False, only=None):
                     shutil.copytree(crate, dest)
                     rel = rt.relative_to(crate)
                     (dest / rel).write_text(mtext)
+                    mlabel = label.replace("//%s" % crate_rel,
+                                           "//build/mutants/%s" % mid) \
+                        if label.startswith("//%s" % crate_rel) else label
                     ok, err = bazel_build(
-                        tree, "//build/mutants/%s:%s" % (mid, target))
+                        tree, mlabel)
                     records.append({
                         "id": mid, "clause": cid, "mutant": mname,
                         "verdict": "SURVIVED" if ok else "CAUGHT",
@@ -176,9 +219,12 @@ def main():
                     help="keep the mutant copies under build/mutants/")
     ap.add_argument("--json", action="store_true", help="emit JSON")
     ap.add_argument("--only", help="mutate only one fn's clauses")
+    ap.add_argument("--target", help="bazel target within the crate "
+                    "(for crate families with several targets)")
     args = ap.parse_args()
 
-    result = run(args.tree, args.crate, keep=args.keep, only=args.only)
+    result = run(args.tree, args.crate, keep=args.keep, only=args.only,
+                 only_target=args.target)
 
     if args.json:
         print(json.dumps(result, indent=2))
