@@ -42,13 +42,42 @@ import sys
 from pathlib import Path
 
 # A `fn` declaration, possibly with pub / pub(crate) / crate visibility.
-FN_RE = re.compile(r"\b(?:pub(?:\([^)]*\))?\s+)?fn\s+(?P<name>\w+)\s*\(")
+# Generics (`fn name<T, F>(...)`) are skipped by find_contracts, which scans
+# a balanced `<…>` after the name.
+FN_RE = re.compile(r"\b(?:pub(?:\([^)]*\))?\s+)?fn\s+(?P<name>\w+)\s*")
 
-# A clause: keyword, optional name, then `{ … }`. Kinds per REFERENCE.md.
-# `requires*` / `ensures*` (raw memory) carry a trailing star.
+
+def _find_fn_params(text, pos):
+    """From just past `fn name`, return the index of the `(` of the parameter
+    list, skipping a balanced `<…>` generic parameter list if present.
+    Returns None if there is no parameter list."""
+    n = len(text)
+    i = pos
+    while i < n and text[i] in " \t\n\r":
+        i += 1
+    if i < n and text[i] == "<":
+        depth = 0
+        while i < n:
+            if text[i] == "<":
+                depth += 1
+            elif text[i] == ">":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+        while i < n and text[i] in " \t\n\r":
+            i += 1
+    return i if i < n and text[i] == "(" else None
+
+# A clause: keyword, optional name, then `{ … }`. Kinds per REFERENCE.md:
+# `requires*` / `ensures*` (raw memory) carry a trailing star; `ghost NAME: { … }`
+# declares a parameter only clauses see; `spec { … }` limits what the call does.
+# The name is optional, and a `ghost` name is followed by a colon.
 CLAUSE_RE = re.compile(
-    r"\b(?P<kind>requires\*?|ensures\*?|always|total_if|panics_only_if|canceled)"
-    r"\s+(?:(?P<label>\w+)\s*)?\{")
+    r"\b(?P<kind>requires\*?|ensures\*?|always|total_if|panics_only_if|"
+    r"canceled|ghost|spec)"
+    r"\s+(?:(?P<label>\w+)\s*:?\s*)?\{")
 
 
 def read_fn_clauses(text, pos):
@@ -57,6 +86,10 @@ def read_fn_clauses(text, pos):
     Returns (clauses, body_start). A clause is `keyword [name] { … }`; the fn
     body is the first `{` that is not part of a clause. Stops at the body, so
     clauses never bleed into a later fn's contract.
+
+    Each clause carries its source spans: `start`/`end` over the whole clause
+    text and `body_start`/`body_end` over the braced body. A mutation harness
+    splices mutants in by span, so it never has to re-derive them.
     """
     clauses = []
     i = pos
@@ -80,7 +113,9 @@ def read_fn_clauses(text, pos):
                 j += 1
             clauses.append({"kind": m.group("kind"),
                             "label": m.group("label"),
-                            "body": text[m.end():j - 1].strip()})
+                            "body": text[m.end():j - 1].strip(),
+                            "start": m.start(), "end": j,
+                            "body_start": m.end(), "body_end": j - 1})
             i = j
         else:
             i += 1  # unexpected text (e.g. a `where` clause); skip a char
@@ -94,7 +129,10 @@ def find_contracts(text):
     """
     out = []
     for m in FN_RE.finditer(text):
-        clauses, _ = read_fn_clauses(text, m.end())
+        paren = _find_fn_params(text, m.end())
+        if paren is None:
+            continue
+        clauses, _ = read_fn_clauses(text, paren + 1)
         out.append({"fn": m.group("name"), "clauses": clauses})
     return out
 

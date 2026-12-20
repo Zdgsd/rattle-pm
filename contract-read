@@ -55,9 +55,35 @@ def _load_census():
 CENSUS = _load_census()
 
 # fn declaration, optional visibility. Group names: name, params, returns.
+# The parameter list may follow a generic `<…>` list; _read_fn_signature
+# finds the `(` with CENSUS._find_fn_params, so the regex stops at the name.
 FN_RE = re.compile(
-    r"\b(?P<vis>pub(?:\([^)]*\))?\s+)?fn\s+(?P<name>\w+)\s*\((?P<params>[^)]*)\)"
-    r"\s*(?:->\s*(?P<returns>[^\n{]+?))?\s*(?=\n|\{)")
+    r"\b(?P<vis>pub(?:\([^)]*\))?\s+)?fn\s+(?P<name>\w+)")
+
+
+def read_fn_signature(text, match):
+    """Parse one fn signature (params, returns) from `text` at `match`.
+
+    Returns (params_text, returns) or (None, None) if no parameter list.
+    """
+    paren = CENSUS._find_fn_params(text, match.end())
+    if paren is None:
+        return None, None
+    depth = 0
+    i = paren
+    while i < len(text):
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        i += 1
+    params_text = text[paren + 1:i]
+    rest = text[i + 1:]
+    m = re.match(r"\s*->\s*([^\n{]+?)\s*(?=\n|\{|where\b)", rest)
+    returns = m.group(1).strip() if m else None
+    return params_text, returns
 
 
 def split_top(text, sep=","):
@@ -111,14 +137,18 @@ def read_contracts(rt_path, example=None):
     text = rt_path.read_text()
     records = []
     for m in FN_RE.finditer(text):
+        params_text, returns = read_fn_signature(text, m)
+        if params_text is None:
+            continue
         rec = {
             "file": str(rt_path),
             "example": example,
             "fn": m.group("name"),
-            "params": parse_params(m.group("params") or ""),
-            "returns": (m.group("returns") or "").strip() or None,
+            "params": parse_params(params_text),
+            "returns": returns,
         }
-        clauses, _ = CENSUS.read_fn_clauses(text, m.end())
+        paren = CENSUS._find_fn_params(text, m.end())
+        clauses, _ = CENSUS.read_fn_clauses(text, paren + 1)
         for cl in clauses:
             cl["shape"] = CENSUS.classify(cl["body"])
         if clauses:

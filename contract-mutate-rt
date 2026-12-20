@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+# Copyright 2026 Zdgsd
+# SPDX-License-Identifier: Apache-2.0
+"""contract-mutate-rt — mutate `.rt` block contracts; the prover verdicts.
+
+contract-mutate (v1) rewrote a contract's text and asked contract-diff, a
+SemVer compatibility check, whether the change was compatible. That answers
+whether the SemVer check *sees* a change. This harness asks the prover:
+replace each clause with a mutant, rebuild the crate with bazel, and see
+whether the proof still goes through.
+
+Per clause it generates two mutants:
+
+  drop    delete the clause — does anything in the crate depend on it?
+  false   replace its body with `⊥` — does the proof pin the body down?
+
+Verdicts, per mutant:
+
+  SURVIVED  the mutant builds — the proof cannot tell it from the original,
+            so the clause is not pinned down there
+  CAUGHT    the build fails — the proof rejects the mutant
+  NO-OP     the mutant text equals the original (e.g. `panics_only_if { ⊥ }`
+            mutated to `panics_only_if { ⊥ }`); nothing to build
+
+Clauses are addressed by label, per REFERENCE.md: `fn.kind.label`, or
+`fn.kind.value` when unnamed. A fn may carry several clauses; each is
+mutated independently.
+
+Each mutant is a full copy of the crate under `build/mutants/`, so bazel
+resolves deps from the same workspace and the crate's own tests run too —
+a `drop` mutant caught by a test is caught just as much as one caught by a
+proof.
+
+  contract-mutate-rt TREE CRATE [--keep] [--json] [--only FN]
+
+TREE is the Rattle checkout (bazel workspace root). CRATE is a crate inside
+it, e.g. examples/chunks. The original is built first as a sanity check; if
+it does not build, mutant verdicts are meaningless. Mutant copies are
+removed unless --keep.
+"""
+
+import argparse
+import importlib.util
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from importlib.machinery import SourceFileLoader
+
+HERE = Path(__file__).resolve().parent
+
+
+def _load(name, filename):
+    loader = SourceFileLoader(name, str(HERE / filename))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+CREAD = _load("contract_read", "contract-read")
+
+
+def clause_id(rec, cl):
+    label = cl["label"] or "value"
+    return "%s.%s.%s" % (rec["fn"], cl["kind"], label)
+
+
+def apply_drop(text, cl):
+    """Delete the clause's whole line(s)."""
+    start = text.rfind("\n", 0, cl["start"]) + 1
+    end = cl["end"]
+    while end < len(text) and text[end] in " \t":
+        end += 1
+    if end < len(text) and text[end] == "\n":
+        end += 1
+    return text[:start] + text[end:]
+
+
+def apply_false(text, cl):
+    """Replace the clause body with `⊥`."""
+    return text[:cl["body_start"]] + " ⊥ " + text[cl["body_end"]:]
+
+
+def bazel_target_name(crate):
+    build = crate / "BUILD.bazel"
+    m = re.search(r'name\s*=\s*"([^"]+)"', build.read_text())
+    return m.group(1) if m else None
+
+
+def _sanitize(s):
+    """Bazel-safe directory name: alphanumerics, dots, dashes only."""
+    return re.sub(r"[^A-Za-z0-9.\-]", "-", s)
+
+
+def bazel_build(tree, label, timeout=600):
+    r = subprocess.run(["bazel", "build", label], cwd=str(tree),
+                       capture_output=True, text=True, timeout=timeout)
+    if r.returncode == 0:
+        return True, ""
+    out = (r.stdout or "") + (r.stderr or "")
+    # Prefer the compiler's own error line over bazel's wrapper.
+    for line in out.splitlines():
+        if line.startswith("error:"):
+            return False, line.strip()
+    for line in out.splitlines():
+        if "error" in line.lower():
+            return False, line.strip()
+    tail = [l.strip() for l in out.splitlines() if l.strip()]
+    return False, tail[-1] if tail else "build failed"
+
+
+def run(tree, crate, keep=False, only=None):
+    tree = Path(tree)
+    crate = Path(crate)
+    if not crate.is_absolute():
+        crate = tree / crate
+    target = bazel_target_name(crate)
+    if not target:
+        return {"error": "no name in %s" % (crate / "BUILD.bazel")}
+
+    # Sanity: the original must build.
+    ok, err = bazel_build(tree, "//%s:%s" % (crate.relative_to(tree), target))
+    if not ok:
+        return {"error": "original crate does not build: %s" % err,
+                "original": "FAILED"}
+
+    mut_root = tree / "build" / "mutants"
+    if mut_root.exists():
+        shutil.rmtree(mut_root)
+    mut_root.mkdir(parents=True)
+
+    records = []
+    n = 0
+    for rt in sorted(crate.rglob("*.rt")):
+        for rec in CREAD.read_contracts(rt):
+            if only and rec["fn"] != only:
+                continue
+            text = rt.read_text()
+            for cl in rec["clauses"]:
+                cid = clause_id(rec, cl)
+                for mname, apply in (("drop", apply_drop),
+                                     ("false", apply_false)):
+                    n += 1
+                    mid = "%03d-%s" % (n, _sanitize(
+                        "%s-%s-%s" % (rec["fn"], cl["kind"], cl["label"] or "value")))
+                    mtext = apply(text, cl)
+                    if mtext.strip() == text.strip():
+                        records.append({"id": mid, "clause": cid,
+                                        "mutant": mname, "verdict": "NO-OP"})
+                        continue
+                    dest = mut_root / mid
+                    shutil.copytree(crate, dest)
+                    rel = rt.relative_to(crate)
+                    (dest / rel).write_text(mtext)
+                    ok, err = bazel_build(
+                        tree, "//build/mutants/%s:%s" % (mid, target))
+                    records.append({
+                        "id": mid, "clause": cid, "mutant": mname,
+                        "verdict": "SURVIVED" if ok else "CAUGHT",
+                        "detail": "" if ok else err,
+                    })
+
+    if not keep:
+        shutil.rmtree(mut_root)
+    return {"crate": str(crate), "original": "PROVED", "results": records}
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="contract-mutate-rt")
+    ap.add_argument("tree", help="Rattle checkout (bazel workspace root)")
+    ap.add_argument("crate", help="crate inside the tree, e.g. examples/chunks")
+    ap.add_argument("--keep", action="store_true",
+                    help="keep the mutant copies under build/mutants/")
+    ap.add_argument("--json", action="store_true", help="emit JSON")
+    ap.add_argument("--only", help="mutate only one fn's clauses")
+    args = ap.parse_args()
+
+    result = run(args.tree, args.crate, keep=args.keep, only=args.only)
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return
+
+    if "error" in result:
+        print(result["error"])
+        return
+
+    print("contract-mutate-rt — %s (original: %s)" % (result["crate"],
+                                                        result["original"]))
+    print()
+    counts = {"SURVIVED": 0, "CAUGHT": 0, "NO-OP": 0}
+    for rec in result["results"]:
+        counts[rec["verdict"]] = counts.get(rec["verdict"], 0) + 1
+        line = "%-28s %-6s %-9s" % (rec["clause"], rec["mutant"],
+                                    rec["verdict"])
+        if rec["verdict"] == "CAUGHT" and rec.get("detail"):
+            line += "  " + rec["detail"][:80]
+        print(line)
+    print()
+    print("%d mutants: %d survived, %d caught, %d no-op." % (
+        len(result["results"]), counts["SURVIVED"], counts["CAUGHT"],
+        counts["NO-OP"]))
+
+
+if __name__ == "__main__":
+    main()
