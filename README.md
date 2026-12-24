@@ -7,9 +7,10 @@ A package manager for [Rattle](https://github.com/anthropics/rattle) — v0 prot
 
 ```console
 $ rattle-pm new greeter --lib        # scaffold a crate (git init + tag included)
+$ cd greeter
 $ rattle-pm add https://github.com/Zdgsd/rattle-json@v0.1.0
 $ rattle-pm install --frozen         # CI mode: fails when the lock is stale
-$ rattle-pm path json                # where the store keeps it
+$ rattle-pm path rattle-json         # where the store keeps it
 $ rattle-pm check                    # run the prebuilt antt over the twins, record receipts
 ```
 
