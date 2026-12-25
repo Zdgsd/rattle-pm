@@ -165,6 +165,33 @@ class IndexTests(unittest.TestCase):
         lock = json.loads((self.root / "buzztail.json").read_text())
         self.assertEqual(lock["packages"]["http"]["version"], "0.1.1")
 
+    def test_add_and_update_prefer_release_over_its_prerelease(self):
+        versions = []
+        # write_index yanks the first entry; keep both 1.0.0 candidates live.
+        for version in ("0.9.0", "1.0.0-rc.1", "1.0.0"):
+            sha, size = make_archive(self.root, "http", version)
+            versions.append((version, sha, size, {}))
+        index = write_index(self.root, {"http": versions})
+
+        def run(*args):
+            subprocess.run([sys.executable, str(SCRIPT), *args, "--index", str(index)],
+                           check=True, capture_output=True)
+            lock = json.loads((self.root / "buzztail.json").read_text())
+            return lock["packages"]["http"]["version"]
+
+        self.assertEqual(run("add", "http"), "1.0.0")
+        self.assertEqual(run("update", "--check"), "1.0.0")
+        self.assertEqual(run("add", "http@1.0.0-rc.1"), "1.0.0-rc.1")
+        self.assertEqual(run("update"), "1.0.0")
+
+    def test_prerelease_ordering(self):
+        key = buzztail.version_key
+        versions = ["0.9.9", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta",
+                    "1.0.0-rc.2", "1.0.0-rc.10", "1.0.0"]
+        for lower, higher in zip(versions, versions[1:]):
+            self.assertLess(key(lower), key(higher), (lower, higher))
+        self.assertEqual(key("1.0.0+build.3"), key("1.0.0"))
+
     def test_version_ordering_is_numeric(self):
         self.assertEqual(buzztail.version_key("0.10.0") > buzztail.version_key("0.9.0"), True)
         self.assertEqual(buzztail.version_key("0.1.10") > buzztail.version_key("0.1.9"), True)
