@@ -194,11 +194,16 @@ def index_package(index, name):
 def version_key(v):
     """Compare versions the way the vectors order them: numerically per dot
     segment. A prerelease suffix sorts below the release it precedes."""
+    core, separator, prerelease = v.partition("+")[0].partition("-")
     parts = []
-    for seg in v.split("."):
+    for seg in core.split("."):
         m = re.match(r"^(\d+)", seg)
         parts.append(int(m.group(1)) if m else 0)
-    return parts
+    # Compare the numeric core first, then rank a release above any suffix.
+    # Numeric prerelease identifiers sort before text and compare as numbers.
+    identifiers = tuple((0, int(seg)) if seg.isdecimal() else (1, seg)
+                        for seg in prerelease.split("."))
+    return parts, not separator, identifiers
 
 
 def resolve(index, name, want=None):
