@@ -4,7 +4,8 @@
 """rattle-pm — Rattle's package manager (v0 prototype).
 
 Lockfile first, registry later. A package is a git repo tagged vX.Y.Z whose root holds
-rattle.toml, BUILD.bazel, src/, specs/ and proofs/.
+rattle.toml, BUILD.bazel, src/, specs/ and proofs/. For a version on github.com or gitlab.com,
+Rattlery is a verified source beside git (RATTLE_PM_RATTLERY=off resolves new ones from git only).
 
   rattle-pm new NAME [--lib]     scaffold a crate (rattle.toml, BUILD.bazel, src/, specs/, proofs/)
   rattle-pm add URL[@TAG]        add a dependency: resolve it, fetch it, lock it
@@ -18,14 +19,21 @@ exact revision and the content hash of the fetched tree; `install --frozen` is t
 """
 
 import argparse
+import base64
 import hashlib
+import http.client
+import io
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 VERSION = "0.1.0"
@@ -219,6 +227,267 @@ def dep_proved(dest):
     return False
 
 
+# ---------------------------------------------------------------- ed25519 (RFC 8032, verify only)
+
+ED_P = 2**255 - 19
+ED_ORDER = 2**252 + 27742317777372353535851937790883648493
+ED_D = -121665 * pow(121666, -1, ED_P) % ED_P
+
+
+def ed_add(a, b):
+    e = (a[1] - a[0]) * (b[1] - b[0]) % ED_P
+    f = (a[1] + a[0]) * (b[1] + b[0]) % ED_P
+    g, h = 2 * a[3] * b[3] * ED_D % ED_P, 2 * a[2] * b[2] % ED_P
+    w, x, y, z = f - e, h - g, h + g, f + e
+    return w * x % ED_P, y * z % ED_P, x * y % ED_P, w * z % ED_P
+
+
+def ed_mul(scalar, point):
+    out = (0, 1, 1, 0)
+    while scalar:
+        if scalar & 1:
+            out = ed_add(out, point)
+        point, scalar = ed_add(point, point), scalar >> 1
+    return out
+
+
+def ed_point(data):
+    """Decode a 32-byte point, or None."""
+    y = int.from_bytes(data, "little")
+    sign, y = y >> 255, y & (2**255 - 1)
+    if y >= ED_P:
+        return None
+    x2 = (y * y - 1) * pow(ED_D * y * y + 1, -1, ED_P) % ED_P
+    x = pow(x2, (ED_P + 3) // 8, ED_P)
+    if (x * x - x2) % ED_P:
+        x = x * pow(2, (ED_P - 1) // 4, ED_P) % ED_P
+    if (x * x - x2) % ED_P or (x == 0 and sign):
+        return None
+    if x & 1 != sign:
+        x = ED_P - x
+    return x, y, 1, x * y % ED_P
+
+
+ED_BASE = ed_point((4 * pow(5, -1, ED_P) % ED_P).to_bytes(32, "little"))
+
+
+def ed25519_verify(key, message, signature):
+    a, r = ed_point(key), ed_point(signature[:32])
+    s = int.from_bytes(signature[32:], "little")
+    if a is None or r is None or s >= ED_ORDER:
+        return False
+    k = int.from_bytes(hashlib.sha512(signature[:32] + key + message).digest(), "little") % ED_ORDER
+    left, right = ed_mul(s, ED_BASE), ed_add(r, ed_mul(k, a))
+    return all((left[i] * right[2] - right[i] * left[2]) % ED_P == 0 for i in (0, 1))
+
+
+# ---------------------------------------------------------------- rattlery
+#
+# A verified source beside git tags. What it serves is used only when the log holds it, in a
+# checkpoint signed by both keys below. The keys are the Ed25519 ones of
+# https://files.rattlery.com/root.json. The post-quantum signatures beside them are not checked.
+
+RATTLERY_FILES = "https://files.rattlery.com"
+RATTLERY_API = "https://api.rattlery.dev"
+HUB_KEY = bytes.fromhex("6dc245bdfb1e2c983606b2beafad56c9f9027b0c6381a3b8236c3dc24956d6fe")
+WITNESS_KEY = bytes.fromhex("9286e70972e2ecfb349f1951292b343f394a9f380a1e977934a41876c5fc8af3")
+LOG_ORIGIN = "rattlery.dev/log"
+WITNESS_NAME = "witness.rattlery.dev"
+
+
+def rattlery_get(host, path, limit=16 << 20, warn=None):
+    """The body Rattlery serves at path, or None on a 404. RATTLE_PM_RATTLERY replaces the host.
+    With warn, no answer or any other HTTP error prints it and gives None too."""
+    other = os.environ.get("RATTLE_PM_RATTLERY")
+    url = (other if other not in (None, "", "off") else host) + path
+    request = urllib.request.Request(url, headers={"User-Agent": "rattle-pm/" + VERSION})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            body = response.read(limit + 1)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        reason = "Rattlery answered %d for %s" % (e.code, url)
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        reason = "cannot reach Rattlery at %s: %s" % (url, e)
+    else:
+        if len(body) > limit:
+            die("Rattlery sent too much for %s" % url)
+        return body
+    if not warn:
+        die(reason)
+    print("rattle-pm: warning: %s. %s" % (reason, warn))
+    return None
+
+
+def rattlery_must_get(host, path, limit=16 << 20):
+    body = rattlery_get(host, path, limit)
+    if body is None:
+        die("Rattlery does not serve %s" % path)
+    return body
+
+
+def rattlery_name(url, tag):
+    """(name, version) when Rattlery could hold this git dependency, else (None, None)."""
+    address = url.rstrip("/").removesuffix(".git").lower()
+    m = re.fullmatch(r"https://((?:github|gitlab)\.com(?:/[a-z0-9_.-]+){2,})", address)
+    v = re.fullmatch(r"v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)", tag or "")
+    if not m or not v or {".", ".."} & set(m[1].split("/")):
+        return None, None
+    return m[1], v[1]
+
+
+def open_checkpoint(body):
+    """(size, root hash) of a checkpoint signed by the hub and cosigned by the witness."""
+    head, _, signatures = body.partition(b"\n\n")
+    text = head + b"\n"
+    hub = witness = False
+    try:
+        for line in signatures.decode().splitlines():
+            _, signer, encoded = line.split(" ")
+            raw = base64.b64decode(encoded)
+            if signer == LOG_ORIGIN and len(raw) == 68:
+                hub = hub or ed25519_verify(HUB_KEY, text, raw[4:])
+            elif signer == WITNESS_NAME and len(raw) == 76:
+                stamp = int.from_bytes(raw[4:12], "big")
+                signed = b"cosignature/v1\ntime %d\n" % stamp + text
+                witness = witness or ed25519_verify(WITNESS_KEY, signed, raw[12:])
+        origin, size, root = head.decode().split("\n")[:3]
+        size, root = int(size), base64.b64decode(root)
+    except ValueError:
+        die("Rattlery's checkpoint is malformed")
+    if not (hub and witness and origin == LOG_ORIGIN):
+        die("Rattlery's checkpoint is not signed by both the hub and the witness key")
+    return size, root
+
+
+def check_inclusion(record, index, size, proof, root):
+    """RFC 6962: does the tree of `size` entries with this root hold record at index?"""
+    node, last = index, size - 1
+    h = hashlib.sha256(b"\0" + record).digest()
+    for sibling in proof:
+        if last == 0:
+            return False
+        if node & 1 or node == last:
+            h = hashlib.sha256(b"\1" + sibling + h).digest()
+            while node and not node & 1:
+                node, last = node >> 1, last >> 1
+        else:
+            h = hashlib.sha256(b"\1" + h + sibling).digest()
+        node, last = node >> 1, last >> 1
+    return 0 <= index < size and last == 0 and h == root
+
+
+def logged_size(package, version, index, digest):
+    """Prove that log entry `index` publishes this archive as package@version. Returns (size,
+    imported), where imported means Rattlery's operator published it and not the author."""
+    what = "%s@%s" % (package, version)
+    size, root = open_checkpoint(rattlery_must_get(RATTLERY_FILES, "/log/checkpoint.witnessed"))
+    if index >= size:
+        die("%s is not in a witnessed checkpoint of Rattlery's log yet. Try again shortly" % what)
+    record = rattlery_must_get(RATTLERY_FILES, "/log/entries/%d" % index)
+    reply = rattlery_must_get(RATTLERY_API, "/v0/log/proof/%d?size=%d" % (index, size))
+    try:
+        proof = [base64.b64decode(x) for x in json.loads(reply)["proof"]]
+        if not check_inclusion(record, index, size, proof, root):
+            die("%s: the log entry is not in Rattlery's signed log (inclusion proof failed)" % what)
+        entry = json.loads(record.split(b"\n", 1)[0])
+        # A github.com package may be signed without its host.
+        if entry["name"] not in (package, package.removeprefix("github.com/")) or \
+                (entry["kind"], entry["version"], entry["sha256"]) != ("publish", version, digest):
+            die("%s: log entry %d does not publish this archive" % (what, index))
+        imported = entry.get("publisher", {}).get("github", "").startswith("import:github:")
+        return int(entry["size"]), imported
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        die("%s: Rattlery's log entry or proof is malformed" % what)
+
+
+def extract(data, dest):
+    """Unpack a tar of plain files and folders that all stay inside dest."""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tar:
+            for member in tar:
+                parts = member.name.split("/")
+                lower = {part.lower() for part in parts}
+                if not (member.isfile() or member.isdir()) or member.sparse or "\\" in member.name \
+                        or ":" in member.name or {"", ".", "..", ".git"} & lower:
+                    die("unsafe entry in the archive: %r" % member.name)
+                target = dest.joinpath(*parts)
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with open(target, "xb") as f:
+                        f.write(tar.extractfile(member).read())
+                    target.chmod(0o755 if member.mode & 0o100 else 0o644)
+    except (tarfile.TarError, OSError) as e:
+        die("the archive cannot be read: %s" % e)
+
+
+def fetch_rattlery(name, package, version, index, digest):
+    size, imported = logged_size(package, version, index, digest)
+    dest = store_dir(name, digest)
+    if dest.exists():
+        return dest, imported
+    data = rattlery_must_get(RATTLERY_FILES, "/a/" + digest, size)
+    if hashlib.sha256(data).hexdigest() != digest:
+        die("%s@%s: the archive does not match the hash in Rattlery's log" % (package, version))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(dir=dest.parent))
+    try:
+        (tmp / "tree").mkdir()
+        extract(data, tmp / "tree")
+        try:
+            (tmp / "tree").rename(dest)
+        except OSError:
+            if not dest.exists():  # another install got there first
+                raise
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return dest, imported
+
+
+def from_rattlery(name, url, tag, locked):
+    """(rev, source, dest, warning|None) from Rattlery, or None to resolve from git. A url
+    locked to git stays on git."""
+    package, version = rattlery_name(url, tag)
+    source = locked.get("source", "")
+    if package is None or source.startswith("git+%s?" % url):
+        return None
+    prefix = "rattlery+%s?version=%s&log=" % (package, version)
+    if source.startswith(prefix):
+        index, digest = source[len(prefix):], locked.get("rev", "")
+        if not (index.isdecimal() and re.fullmatch("[0-9a-f]{64}", digest)):
+            die("dependency %s: its %s entry is malformed" % (name, LOCKFILE))
+        dest = store_dir(name, digest)
+        if not dest.exists():
+            fetch_rattlery(name, package, version, int(index), digest)
+        return digest, source, dest, None
+    if os.environ.get("RATTLE_PM_RATTLERY") == "off":
+        return None
+    # The index is unsigned: it only says where to look in the log.
+    warn = None if source.startswith("rattlery+") else "%s comes from its git tag" % name
+    body = rattlery_get(RATTLERY_FILES, "/index/" + package, warn=warn)
+    if body is None:
+        return None
+    try:
+        rows = [json.loads(line) for line in body.decode().splitlines()]
+        row = next((r for r in rows if r["vers"] == version), None)
+        if row is None:
+            return None
+        index, digest = int(row["index"]), str(row["sha256"])
+    except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        die("Rattlery's index of %s is malformed" % package)
+    dest, imported = fetch_rattlery(name, package, version, index, digest)
+    warns = []
+    if row.get("yanked"):
+        warns.append("%s@%s is yanked on Rattlery" % (package, version))
+    if imported:
+        warns.append("Rattlery's operator imported %s@%s, its author did not publish it"
+                     % (package, version))
+    return digest, prefix + str(index), dest, "; ".join(warns) or None
+
+
 # ---------------------------------------------------------------- proof evidence
 
 
@@ -247,9 +516,26 @@ def verdict(proved_flag, proof):
 # ---------------------------------------------------------------- lock
 
 
-def resolve_all(manifest, root):
-    """Resolve, fetch and hash every dependency. Returns (entries, warnings)."""
+def read_lock(root):
+    """name -> entry of the present lock. Empty when there is none."""
+    try:
+        # As write_lock wrote it: on Windows the header's dash is not UTF-8.
+        text = (Path(root) / LOCKFILE).read_text(errors="replace")
+        lock = {e.get("name"): e for e in tomllib.loads(text).get("package", [])}
+        if not all(isinstance(e.get("source", ""), str) for e in lock.values()):
+            raise ValueError("a source is not text")
+        return lock
+    except FileNotFoundError:
+        return {}
+    except ValueError as e:
+        die("%s does not parse: %s. Delete it to resolve everything again" % (LOCKFILE, e))
+
+
+def resolve_all(manifest, root, added=None):
+    """Resolve, fetch and hash every dependency. Returns (entries, warnings). The dependency
+    being added picks its source anew. The others keep the one the lock names."""
     entries, warnings = [], []
+    lock = read_lock(root)
     for name, spec in sorted((manifest.get("dependencies") or {}).items()):
         if isinstance(spec, dict) and "path" in spec:
             p = Path(spec["path"])
@@ -266,10 +552,17 @@ def resolve_all(manifest, root):
             url = tag = None
         if not url:
             die("dependency %s: needs git = \"URL\" or path = \"DIR\"" % name)
-        rev, source, warn = resolve(url, tag)
+        locked = {} if name == added else lock.get(name, {})
+        found = from_rattlery(name, url, tag, locked)
+        if not found:
+            rev, source, warn = resolve(url, tag)
+            found = not tag and from_rattlery(name, url, source.partition("?tag=")[2], locked)
+        if found:
+            rev, source, dest, warn = found
+        else:
+            dest = fetch(name, url, rev)
         if warn:
             warnings.append("%s: %s" % (name, warn))
-        dest = fetch(name, url, rev)
         entries.append({"name": name, "source": source, "rev": rev,
                         "hash": content_hash(dest), "proved": dep_proved(dest)})
     return entries, warnings
@@ -359,14 +652,18 @@ def cmd_add(args):
     if tag:
         spec["tag"] = tag
     (m.setdefault("dependencies", {}))[name] = spec
-    entries, warnings = resolve_all(m, root)
+    entries, warnings = resolve_all(m, root, added=name)
     (root / MANIFEST).write_text(dump_manifest(m))
     write_lock(entries)
     for w in warnings:
         print("rattle-pm: warning: %s" % w)
     entry = next(e for e in entries if e["name"] == name)
     print("rattle-pm: added %s -> %s" % (name, entry["source"]))
-    if entry["rev"]:
+    if entry["source"].startswith("rattlery+") and \
+            not (store_dir(name, entry["rev"]) / "MODULE.bazel").is_file():
+        print("  this archive has no MODULE.bazel, the Bazel setup is on https://rattlery.dev/packages/"
+              + entry["source"][len("rattlery+"):].partition("?")[0])
+    elif entry["rev"]:
         print("  for Bazel, add to MODULE.bazel:")
         print('    bazel_dep(name = "%s")' % name)
         print('    local_path_override(module_name = "%s", path = "%s")'

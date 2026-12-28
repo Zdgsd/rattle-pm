@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Rattlery as a verified source beside git tags: `rattle-pm add` takes a version from
+  [Rattlery](https://rattlery.dev) when it has it, checks the archive against the signed, witnessed
+  log with keys pinned in the script, and locks it. Without an entry the git tag resolves as
+  before, and `install` keeps a git lock on git. `RATTLE_PM_RATTLERY=off` resolves new dependencies
+  from git only.
+- A lock file that cannot be read now stops `install` and `add`. Delete it to resolve everything again.
 - `cargo-rattle` — the command half of the package manager (step 5 of
   [rfcs/0000-packages.md](https://github.com/openrattleorg/rattle/blob/main/rfcs/0000-packages.md),
   openrattleorg/rattle#405/#244), under the name on main:
