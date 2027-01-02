@@ -518,7 +518,8 @@ def main():
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(fn=cmd_proof_status)
 
-    args = ap.parse_args()
+    # Cargo passes the plugin name as the first argument.
+    args = ap.parse_args(sys.argv[2:] if sys.argv[1:2] == ["rattle"] else None)
     args.fn(args)
 
 
