@@ -91,6 +91,13 @@ class IndexTests(unittest.TestCase):
             "http": [("0.1.0", s2, z2, {"ascii": "0.2.0"}),
                      ("0.1.1", s3, z3, {"ascii": "0.2.0"})]})
 
+    def test_cargo_forwards_the_subcommand_name(self):
+        self.build()
+        subprocess.run([sys.executable, str(SCRIPT), "rattle", "add", "http",
+                        "--index", str(self.index)], check=True, capture_output=True)
+        lock = json.loads((self.root / "Rattle.json").read_text())
+        self.assertEqual(lock["packages"]["http"]["version"], "0.1.1")
+
     def test_add_name_picks_highest_live_version_and_pulls_requires(self):
         self.build()
         subprocess.run([sys.executable, str(SCRIPT), "add", "http",
